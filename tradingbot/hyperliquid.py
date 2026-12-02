@@ -293,7 +293,7 @@ class LiveAccount(PaperAccount):
         raw = self.get_state("live:ledger_ms")
         if raw is None:
             # Erster Lauf: alles vor dem ersten Echtgeld-Trade gehört schon zum Startkapital
-            times = [t.opened_at for t in self.trades()] + [p.opened_at for p in self.positions().values()]
+            times = [int(t["opened_at"]) for t in self.trades()] + [p.opened_at for p in self.positions().values()]
             start_ms = int(min(times) * 1000) if times else int(time.time() * 1000)
             with self.conn:
                 self.conn.execute("INSERT OR IGNORE INTO state (key, value) VALUES ('live:ledger_ms', ?)", (str(start_ms),))

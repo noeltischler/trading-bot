@@ -219,7 +219,9 @@ def test_deposits_raise_start_equity_once(tmp_path):
     ex.info.post = lambda path, body: [r for r in ledger if r["time"] >= body["startTime"]]
     acc = LiveAccount(tmp_path / "live.db", client=ex, account_address=me)
     acc.set_state("live:start_equity", "100.00")
-    acc.open(Position.open("ETH", LONG, 100.0, 100.0, 0.75, 3.0, 1_000))  # erster Trade bei t=1000 s
+    acc.open(Position.open("BTC", LONG, 100.0, 100.0, 0.75, 3.0, 1_000))  # erster Trade bei t=1000 s
+    acc.close("BTC", 0.0, "test")  # abgeschlossene Trades zählen beim Startzeitpunkt mit
+    acc.open(Position.open("ETH", LONG, 100.0, 100.0, 0.75, 3.0, 1_500))
     ledger += [
         {"time": 500_000, "delta": {"type": "deposit", "usdc": "100"}},  # vor dem Start: gehört zum Startkapital
         {"time": 2_000_000, "delta": {"type": "send", "user": "0x" + "9" * 40, "destination": me, "usdc": "100",
