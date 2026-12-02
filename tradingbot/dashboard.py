@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
+from pathlib import Path
 
 import pandas as pd
 
@@ -289,6 +290,21 @@ svg.bars .hit:hover { fill:var(--hover) }
 
 _LOGO = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 4 8-9"/><path d="M15 6h5v5"/></svg>')
 
+# Logo im Browser-Tab und auf dem Handy-Startbildschirm (Dateien in tradingbot/static)
+_ICON_LINKS = ('<link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+               '<link rel="icon" href="/favicon.png" sizes="32x32" type="image/png">'
+               '<link rel="apple-touch-icon" href="/apple-touch-icon.png">')
+STATIC = {"favicon.svg": "image/svg+xml", "favicon.png": "image/png", "apple-touch-icon.png": "image/png"}
+
+
+def static_file(path: str) -> tuple[bytes, str] | None:
+    """Tab-Logo usw. (auch unter /echtgeld/... und ohne Anmeldung, wie Browser es erwarten)."""
+    name = path.rsplit("/", 1)[-1]
+    if name not in STATIC:
+        return None
+    return (Path(__file__).with_name("static") / name).read_bytes(), STATIC[name]
+
+
 _SUN = ('<svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/>'
         '<path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>')
 _LOGOUT = ('<a class="out" href="/logout" title="Abmelden">'
@@ -407,7 +423,7 @@ def _page(title: str, tab: str, body: str, script: str = "", reload: bool = True
 <meta name="theme-color" content="#f4f6fb">
 <script>try {{ if (localStorage.getItem('theme') === 'dark') {{ document.documentElement.setAttribute('data-theme', 'dark');
 document.querySelector('meta[name=theme-color]').content = '#070b14'; }} }} catch (e) {{}}</script>
-<title>{html.escape(title)}</title>
+<title>{html.escape(title)}</title>{_ICON_LINKS}
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>{_CSS}</style></head><body{"" if reload else " data-noreload"}>
@@ -1788,7 +1804,7 @@ def login_page(title: str, error: bool = False, next_url: str = "/") -> str:
 <html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script>try {{ if (localStorage.getItem('theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark'); }} catch (e) {{}}</script>
-<title>Anmelden · {html.escape(title)}</title>
+<title>Anmelden · {html.escape(title)}</title>{_ICON_LINKS}
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>{_CSS}
 body.lp {{ padding-left:0 !important }}
@@ -1825,6 +1841,16 @@ def serve(db_path: str | None = None, start_equity: float = 10_000.0, fee_pct: f
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             url = urlparse(self.path)
+            icon = static_file(url.path)
+            if icon is not None:
+                body, kind = icon
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Cache-Control", "public, max-age=604800")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if password:
                 if url.path == "/login":
                     return self._send(200, login_page(title, next_url=_safe_next(parse_qs(url.query).get("next", ["/"])[0])))
