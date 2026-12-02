@@ -416,3 +416,14 @@ def test_relay_requests_are_built_on_server_and_restricted(monkeypatch):
     assert d.hl_exchange_allowed(body, "mainnet") and not d.hl_exchange_allowed(body, "testnet")
     assert not d.hl_exchange_allowed({**body, "nonce": 6}, "mainnet")
     assert "relayQuote(event)" in d.render_wallet("T", "mainnet") and "relayQuote(event)" not in d.render_wallet("T", "testnet")
+
+
+def test_tab_icon_is_linked_and_served():
+    from tradingbot.dashboard import login_page, static_file
+
+    acc = PaperAccount(":memory:")
+    assert 'rel="icon" href="/favicon.svg"' in render(acc) and "apple-touch-icon" in login_page("Bot")
+    body, kind = static_file("/echtgeld/favicon.svg")
+    assert kind == "image/svg+xml" and body.startswith(b"<svg")
+    assert static_file("/apple-touch-icon.png")[0][:4] == b"\x89PNG"
+    assert static_file("/../config.yaml") is None
