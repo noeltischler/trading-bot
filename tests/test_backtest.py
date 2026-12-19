@@ -84,3 +84,19 @@ def test_meanrev_long_on_dip_in_uptrend_once():
 def test_unknown_strategy_rejected():
     with pytest.raises(ValueError):
         StrategyParams(kind="magic")
+
+
+def test_cooldown_after_losing_stop_skips_new_entries():
+    from tradingbot.strategy import FLAT
+    closes = [100.0] * 10 + [96.0] + [100.0] * 20
+    df = _frame(closes)
+    sig = pd.Series(FLAT, index=df.index)
+    sig[2] = LONG    # Long, wird bei 96 ausgestoppt (Verlust)
+    sig[12] = LONG   # kurz danach: in der Pause
+    sig[25] = LONG   # nach der Pause
+    bp = BacktestParams(fee_pct=0.0, stop_pct=1.0, trail_pct=50.0, cooldown_hours=2)  # 2 h = 8 Kerzen à 15 min
+    res = run(df, bp, sig=sig)
+    entries = [t.entry_time // 900 for t in res.trades]
+    assert entries == [3, 26]
+    res0 = run(df, BacktestParams(fee_pct=0.0, stop_pct=1.0, trail_pct=50.0), sig=sig)
+    assert [t.entry_time // 900 for t in res0.trades] == [3, 13]  # ohne Pause sofort wieder drin (Position bleibt offen)

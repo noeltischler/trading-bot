@@ -13,7 +13,7 @@ import time
 import pandas as pd
 
 from tradingbot.anchor import anchor_due_days
-from tradingbot.backtest import atr_pcts, entry_risk
+from tradingbot.backtest import atr_pcts, entry_risk, in_cooldown
 from tradingbot import news, notify
 from tradingbot.config import Config
 from tradingbot.events import event_near, upcoming_gap
@@ -38,6 +38,13 @@ def account_marks(account: PaperAccount, now: float | None = None) -> tuple[floa
         if t["closed_at"] // 86400 < today:
             day_start = t["balance"]
     return peak, day_start
+
+
+def last_loss_stop(account: PaperAccount, coin: str) -> int | None:
+    """Zeitpunkt (Unix-Sekunden) des letzten Verlust-Stops auf diesem Coin, sonst None."""
+    row = account.conn.execute(
+        "SELECT MAX(closed_at) FROM trades WHERE coin = ? AND reason = 'stop' AND pnl < 0", (coin,)).fetchone()
+    return row[0] if row and row[0] is not None else None
 
 
 def own_open(account: PaperAccount, cfg: Config) -> int:
@@ -130,6 +137,8 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
             event = event_near(now, bp.event_pause_hours, bp.event_pause_hours) if bp.event_pause_hours > 0 else None
             if pos is None and event:
                 log.info("%s Signal ignoriert: Pause wegen Termin „%s“", coin, event)
+            elif pos is None and in_cooldown(bp, last_loss_stop(account, coin), now):
+                log.info("%s Signal ignoriert: Pause nach Verlust-Stop (%g h)", coin, bp.cooldown_hours)
             elif pos is None and risk == 0:
                 log.info("%s Signal ignoriert: Tagesverlust-Grenze erreicht, Pause bis Mitternacht (UTC)", coin)
             elif pos is None and not allow_entries:
