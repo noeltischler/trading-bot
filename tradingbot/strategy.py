@@ -51,7 +51,7 @@ import pandas as pd
 from tradingbot.indicators import adx, atr, ema, macd_hist, rsi, supertrend
 
 LONG, FLAT, SHORT = 1, 0, -1
-KINDS = ("ema", "breakout", "meanrev", "wedge", "fvg", "supertrend", "fib", "sweep", "squeeze", "holygrail")
+KINDS = ("ema", "breakout", "meanrev", "wedge", "fvg", "supertrend", "fib", "sweep", "squeeze", "holygrail", "candle")
 
 
 @dataclass
@@ -89,6 +89,10 @@ class StrategyParams:
                                  # Braucht die Spalte fear_greed, siehe sentiment.with_fear_greed.
     fg_low: float = 25.0         # bis hierhin gilt: extreme Angst
     fg_high: float = 75.0        # ab hier gilt: extreme Gier
+    adx_max: float = 0.0         # nur bei schwachem Trend: ADX unter diesem Wert (z. B. 25, 0 = aus)
+    cooldown_only: bool = False  # Strategie handelt nur, solange der Coin nach einem Verlust-Stop
+                                 # in der Pause ist (risk.cooldown_hours), mit kleinerer Größe
+                                 # (risk.cooldown_risk_factor). Sonst wird sie ignoriert.
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -115,6 +119,8 @@ class StrategyParams:
             return f"Squeeze {self.lookback}"
         if self.kind == "holygrail":
             return f"Holy Grail {self.fast}"
+        if self.kind == "candle":
+            return f"Kerzen {self.lookback}" + (" (Pause)" if self.cooldown_only else "")
         period = "" if self.rsi_period == 14 else f"-{self.rsi_period}"
         return f"RSI{period} {self.rsi_low:g}/{self.rsi_high:g}"
 
@@ -250,6 +256,26 @@ def fib_pullbacks(df: pd.DataFrame, lookback: int) -> tuple[np.ndarray, np.ndarr
     return long_, short
 
 
+def candle_patterns(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Umkehr-Kerzen: (bullish, bearish).
+    bullish: Hammer, Bullish Engulfing oder Morning Star; bearish: Shooting Star,
+    Bearish Engulfing oder Evening Star. Nur Daten bis zur jeweiligen Kerze."""
+    o, h, l, c = df["open"], df["high"], df["low"], df["close"]
+    body = (c - o).abs()
+    rng = (h - l).replace(0, np.nan)
+    upper = h - np.maximum(o, c)
+    lower = np.minimum(o, c) - l
+    hammer = (lower >= 2 * body) & (upper <= 0.3 * body + 0.1 * rng) & (body > 0.05 * rng)
+    star = (upper >= 2 * body) & (lower <= 0.3 * body + 0.1 * rng) & (body > 0.05 * rng)
+    po, pc = o.shift(), c.shift()
+    bull_eng = (c > o) & (pc < po) & (c >= po) & (o <= pc)
+    bear_eng = (c < o) & (pc > po) & (c <= po) & (o >= pc)
+    o2, c2, b1 = o.shift(2), c.shift(2), body.shift()
+    morning = (c2 < o2) & (b1 < 0.5 * (c2 - o2).abs()) & (c > o) & (c > (o2 + c2) / 2)
+    evening = (c2 > o2) & (b1 < 0.5 * (c2 - o2).abs()) & (c < o) & (c < (o2 + c2) / 2)
+    return (hammer | bull_eng | morning).fillna(False), (star | bear_eng | evening).fillna(False)
+
+
 def with_btc(df: pd.DataFrame, btc: pd.DataFrame) -> pd.DataFrame:
     """Hängt den Bitcoin-Schlusskurs zur selben Zeit als Spalte btc_close an
     (für btc_filter). Fehlende Zeiten bekommen den letzten bekannten Kurs."""
@@ -272,21 +298,33 @@ def label(p: "StrategyParams | tuple | list") -> str:
     return " + ".join(x.label() for x in p) if isinstance(p, (list, tuple)) else p.label()
 
 
-def last_signal(df: pd.DataFrame, p: "StrategyParams | tuple | list") -> tuple[int, str]:
+def _pick(p, cooldown: bool) -> list:
+    """Strategien für den normalen Betrieb oder (cooldown=True) für die Pause nach einem Verlust-Stop."""
+    return [x for x in (p if isinstance(p, (list, tuple)) else [p]) if x.cooldown_only == cooldown]
+
+
+def has_cooldown_strategy(p) -> bool:
+    return bool(_pick(p, True))
+
+
+def last_signal(df: pd.DataFrame, p: "StrategyParams | tuple | list", cooldown: bool = False) -> tuple[int, str]:
     """Signal der letzten Kerze und der Name der Strategie, die es ausgelöst hat
-    (bei mehreren die erste in der Liste, wie in signals)."""
-    for one in (p if isinstance(p, (list, tuple)) else [p]):
-        sig = int(signals(df, one).iloc[-1])
+    (bei mehreren die erste in der Liste, wie in signals). cooldown=True: nur die
+    Strategien mit cooldown_only, sonst nur die übrigen."""
+    for one in _pick(p, cooldown):
+        sig = int(signals(df, one, cooldown=cooldown).iloc[-1])
         if sig != FLAT:
             return sig, one.label()
     return FLAT, ""
 
 
-def signals(df: pd.DataFrame, p: "StrategyParams | tuple | list | None" = None) -> pd.Series:
-    if isinstance(p, (list, tuple)):
+def signals(df: pd.DataFrame, p: "StrategyParams | tuple | list | None" = None, cooldown: bool = False) -> pd.Series:
+    """cooldown=False: Signale der normalen Strategien; True: nur der Strategien mit
+    cooldown_only (für die Pause nach einem Verlust-Stop)."""
+    if isinstance(p, (list, tuple)) or (p is not None and p.cooldown_only != cooldown):
         out = pd.Series(FLAT, index=df.index)
-        for one in reversed(p):  # die erste Strategie in der Liste hat Vorrang
-            sig = signals(df, one)
+        for one in reversed(_pick(p, cooldown)):  # die erste Strategie in der Liste hat Vorrang
+            sig = signals(df, one, cooldown)
             out = sig.where(sig != FLAT, out)
         return out
     p = p or StrategyParams()
@@ -358,6 +396,14 @@ def signals(df: pd.DataFrame, p: "StrategyParams | tuple | list | None" = None) 
         short = _rising(strong & falling_e & touched_down & (close < df["low"].shift()))
         if p.use_trend:
             long_, short = long_ & up, short & down
+    elif p.kind == "candle":
+        # Seitwärtsphase: Umkehr-Kerze (Hammer, Engulfing, Morning/Evening Star) am Rand
+        # der Spanne der letzten lookback Kerzen. Long unten, Short oben.
+        bull, bear = candle_patterns(df)
+        lo = df["low"].rolling(p.lookback).min()
+        hi = df["high"].rolling(p.lookback).max()
+        long_ = bull & (df["low"] <= lo * 1.01)
+        short = bear & (df["high"] >= hi * 0.99)
     else:  # meanrev
         r = rsi(close, p.rsi_period)
         ready = r.notna() & trend.notna()
@@ -370,6 +416,9 @@ def signals(df: pd.DataFrame, p: "StrategyParams | tuple | list | None" = None) 
     if p.adx_min > 0:
         strong = adx(df) > p.adx_min
         long_, short = long_ & strong, short & strong
+    if p.adx_max > 0:
+        weak = adx(df) < p.adx_max
+        long_, short = long_ & weak, short & weak
     if p.macd_confirm:
         h = macd_hist(close)
         long_, short = long_ & (h > 0), short & (h < 0)

@@ -227,3 +227,24 @@ def test_live_step_pauses_coin_after_losing_stop():
     acc2.close("BTC", 101.0, "stop", when=int(_time.time()) - 49 * 3600)
     step(cfg, FakeMarket(_frame(closes), price=closes[-1]), acc2)
     assert acc2.position("BTC") is not None
+
+
+def test_live_step_uses_pause_strategy_with_half_size():
+    import dataclasses, time as _time
+    closes = _uptrend_with_fresh_cross()
+    cfg = _cfg()
+    pause_sp = dataclasses.replace(cfg.strategy, cooldown_only=True)
+    cfg = dataclasses.replace(cfg, strategy=(pause_sp,),
+                              risk=dataclasses.replace(cfg.risk, cooldown_hours=48, cooldown_risk_factor=0.5))
+    # ohne Pause: Pausen-Strategie handelt nicht
+    acc = PaperAccount(":memory:", fee_pct=0.0)
+    step(cfg, FakeMarket(_frame(closes), price=closes[-1]), acc)
+    assert acc.position("BTC") is None
+    # in der Pause: handelt mit halber Größe
+    acc2 = PaperAccount(":memory:", fee_pct=0.0)
+    acc2.open(Position.open("BTC", SHORT, 100.0, acc2.balance, 1.0, 1.0, 0))
+    acc2.close("BTC", 101.0, "stop", when=int(_time.time()) - 3600)
+    step(cfg, FakeMarket(_frame(closes), price=closes[-1]), acc2)
+    pos = acc2.position("BTC")
+    assert pos is not None
+    assert pos.qty * (pos.entry - pos.stop) == pytest.approx(acc2.balance * 0.005, rel=0.01)

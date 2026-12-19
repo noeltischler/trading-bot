@@ -3,7 +3,8 @@
 Ablauf (täglich per Zeitplan: python -m tradingbot learn):
 1. Einmal pro Woche testet der Bot Varianten seiner aktuellen Einstellung auf dem
    letzten Jahr: Stop, Trailing, Seitwärts-Erkennung für RSI-2, je eine Strategie
-   weglassen. Gerechnet wird getrennt nach Lernzeitraum (erste 2/3) und Testzeitraum
+   weglassen, Pause nach Verlust-Stop (0/24/48/72 h) und kleine Kerzenmuster-Trades
+   in der Seitwärtsphase während dieser Pause. Gerechnet wird getrennt nach Lernzeitraum (erste 2/3) und Testzeitraum
    (letztes 1/3).
 2. Eine Variante wird nur übernommen, wenn sie in BEIDEN Zeiträumen klar besser ist
    als die laufende Einstellung, und zwar zuerst nur fürs Übungskonto.
@@ -33,7 +34,7 @@ import pandas as pd
 
 from tradingbot.backtest import run as run_backtest
 from tradingbot.config import Config
-from tradingbot.strategy import StrategyParams, label as strategy_label, signals, with_btc
+from tradingbot.strategy import StrategyParams, has_cooldown_strategy, label as strategy_label, signals, with_btc
 
 log = logging.getLogger("tradingbot")
 
@@ -45,6 +46,9 @@ ADX_CHOICES = (0.0, 20.0, 25.0)
 STOP_RANGE = (1.5, 6.0)
 TRAIL_RANGE = (2.0, 10.0)
 HISTORY_MAX = 50
+COOLDOWN_CHOICES = (0.0, 24.0, 48.0, 72.0)
+# Pausen-Strategie: Umkehr-Kerze am Rand der Spanne, nur bei schwachem Trend, nur in der Pause
+PAUSE_CANDLE = {"kind": "candle", "lookback": 20, "adx_max": 25.0, "cooldown_only": True}
 
 
 # ---- Einstellungen ----------------------------------------------------------
@@ -58,20 +62,27 @@ def settings_of(cfg: Config) -> dict:
     default = StrategyParams()
     strategies = [{k: v for k, v in dataclasses.asdict(sp).items() if k == "kind" or v != getattr(default, k)}
                   for sp in _as_tuple(cfg.strategy)]
-    s = {"strategy": strategies, "stop_pct": cfg.risk.stop_pct, "trailing_stop_pct": cfg.risk.trailing_stop_pct}
+    s = {"strategy": strategies, "stop_pct": cfg.risk.stop_pct, "trailing_stop_pct": cfg.risk.trailing_stop_pct,
+         "cooldown_hours": float(cfg.risk.cooldown_hours)}
     s["label"] = describe(s)
     return s
 
 
 def describe(s: dict) -> str:
     strategies = tuple(StrategyParams(**x) for x in s["strategy"])
-    return (f"{strategy_label(strategies)} · Stop {s['stop_pct']:g} % · Trail {s['trailing_stop_pct']:g} %"
+    pause = f" · Pause {s['cooldown_hours']:g} h" if s.get("cooldown_hours") else ""
+    return (f"{strategy_label(strategies)} · Stop {s['stop_pct']:g} % · Trail {s['trailing_stop_pct']:g} %{pause}"
             .replace(".", ","))
 
 
 def same(a: dict | None, b: dict | None) -> bool:
+    # Ältere gespeicherte Einstellungen kennen keine Pause: dann zählt sie beim Vergleich nicht
+    keys = ["strategy", "stop_pct", "trailing_stop_pct"]
+    if a is not None and b is not None and "cooldown_hours" in a and "cooldown_hours" in b:
+        keys.append("cooldown_hours")
+
     def core(s):
-        return None if s is None else json.dumps({k: s[k] for k in ("strategy", "stop_pct", "trailing_stop_pct")}, sort_keys=True)
+        return None if s is None else json.dumps({k: s[k] for k in keys}, sort_keys=True)
     return core(a) == core(b)
 
 
@@ -80,7 +91,8 @@ def apply(cfg: Config, s: dict | None) -> Config:
     if not s:
         return cfg
     strategies = tuple(StrategyParams(**x) for x in s["strategy"])
-    risk = dataclasses.replace(cfg.risk, stop_pct=float(s["stop_pct"]), trailing_stop_pct=float(s["trailing_stop_pct"]))
+    risk = dataclasses.replace(cfg.risk, stop_pct=float(s["stop_pct"]), trailing_stop_pct=float(s["trailing_stop_pct"]),
+                               cooldown_hours=float(s.get("cooldown_hours", cfg.risk.cooldown_hours)))
     return dataclasses.replace(cfg, strategy=strategies if len(strategies) > 1 else strategies[0], risk=risk)
 
 
@@ -98,6 +110,14 @@ def _put(account, key: str, value) -> None:
             account.conn.execute("DELETE FROM state WHERE key = ?", (f"learn:{key}",))
     else:
         account.set_state(f"learn:{key}", json.dumps(value))
+
+
+def _filled(cfg: Config, s: dict | None) -> dict | None:
+    """Ältere gespeicherte Einstellungen ohne Pause: Wert aus config.yaml ergänzen."""
+    if s is not None and "cooldown_hours" not in s:
+        s = dict(s, cooldown_hours=float(cfg.risk.cooldown_hours))
+        s["label"] = describe(s)
+    return s
 
 
 def effective(cfg: Config, account, slot: str) -> Config:
@@ -135,8 +155,13 @@ def candidates(s: dict) -> list[dict]:
     adxs = ADX_CHOICES if has_meanrev else (None,)
     out, seen = [], set()
 
-    def add(strategies, st, tr):
-        c = {"strategy": strategies, "stop_pct": st, "trailing_stop_pct": tr}
+    cool = float(s.get("cooldown_hours", 0.0))
+
+    def add(strategies, st, tr, cd=None):
+        c = {"strategy": strategies, "stop_pct": st, "trailing_stop_pct": tr,
+             "cooldown_hours": cool if cd is None else cd}
+        if not c["cooldown_hours"]:  # ohne Pause handelt eine Pausen-Strategie nie
+            c["strategy"] = [x for x in strategies if not x.get("cooldown_only")] or strategies
         key = json.dumps(c, sort_keys=True)
         if key not in seen:
             seen.add(key)
@@ -153,6 +178,12 @@ def candidates(s: dict) -> list[dict]:
     if len(s["strategy"]) > 1:  # je eine Strategie weglassen
         for i in range(len(s["strategy"])):
             add([x for j, x in enumerate(s["strategy"]) if j != i], stop, trail)
+    # Pause nach Verlust-Stop, mit und ohne kleine Kerzenmuster-Trades in der Pause
+    base = [x for x in s["strategy"] if not x.get("cooldown_only")]
+    for cd in COOLDOWN_CHOICES:
+        add(base, stop, trail, cd)
+        if cd:
+            add(base + [dict(PAUSE_CANDLE)], stop, trail, cd)
     return out
 
 
@@ -167,8 +198,10 @@ def evaluate(cfg: Config, frames: dict[str, pd.DataFrame], s: dict, split: int, 
     train, test = [], []
     for coin, df in frames.items():
         if (coin, skey) not in cache:
-            cache[(coin, skey)] = signals(df, c.strategy)
-        for t in run_backtest(df, bp, sig=cache[(coin, skey)]).trades:
+            cool = signals(df, c.strategy, cooldown=True) if has_cooldown_strategy(c.strategy) else None
+            cache[(coin, skey)] = (signals(df, c.strategy), cool)
+        sig, cool = cache[(coin, skey)]
+        for t in run_backtest(df, bp, sig=sig, cool_sig=cool).trades:
             if t.entry_time >= start:
                 (train if t.entry_time < split else test).append(t.pnl)
 
@@ -225,7 +258,7 @@ def load_frames(cfg: Config, days: int = 365, market=None) -> dict[str, pd.DataF
 
 def weekly(cfg: Config, account, frames: dict[str, pd.DataFrame], now: float, notify_fn=None) -> str:
     """Varianten testen und eine klar bessere fürs Übungskonto übernehmen."""
-    current = _get(account, "paper") or settings_of(cfg)
+    current = _filled(cfg, _get(account, "paper")) or settings_of(cfg)
     t0 = max(int(df["time"].iloc[0]) for df in frames.values())
     t1 = min(int(df["time"].iloc[-1]) for df in frames.values())
     start = t0 + 60 * 86400                   # Anlaufzeit für die Indikatoren
@@ -258,7 +291,7 @@ def weekly(cfg: Config, account, frames: dict[str, pd.DataFrame], now: float, no
 def promotion(cfg: Config, account, frames: dict[str, pd.DataFrame], now: float, notify_fn=None) -> str | None:
     """Läuft die Übungskonto-Einstellung seit mindestens PAPER_DAYS besser als die
     Echtgeld-Einstellung, wird sie fürs Echtgeld vorgeschlagen."""
-    paper, live = _get(account, "paper"), _get(account, "live") or settings_of(cfg)
+    paper, live = _filled(cfg, _get(account, "paper")), _filled(cfg, _get(account, "live")) or settings_of(cfg)
     if not paper or same(paper, live) or same(paper, _get(account, "proposal")) or same(paper, _get(account, "rejected")):
         return None
     since = int(paper.get("since", now))

@@ -20,7 +20,7 @@ import pandas as pd
 from tradingbot.events import event_near
 from tradingbot.indicators import atr
 from tradingbot.position import Position
-from tradingbot.strategy import FLAT, StrategyParams, signals
+from tradingbot.strategy import FLAT, StrategyParams, has_cooldown_strategy, signals
 
 
 @dataclass
@@ -38,6 +38,7 @@ class BacktestParams:
     drawdown_brake_pct: float = 0.0    # >0: Risiko halbieren, solange Konto so viel % unter Höchststand
     event_pause_hours: float = 0.0     # >0: so viele Stunden vor und nach wichtigen Wirtschaftsterminen keine neuen Trades
     cooldown_hours: float = 0.0        # >0: nach einem Verlust-Stop so viele Stunden kein neuer Trade auf dem Coin
+    cooldown_risk_factor: float = 0.5  # Risiko-Faktor für Pausen-Strategien (cooldown_only) während der Pause
 
 
 def entry_risk(bp, equity: float, peak: float, day_start: float, now: float | None = None) -> float:
@@ -127,11 +128,19 @@ def run(
     bp: BacktestParams | None = None,
     sp: StrategyParams | None = None,
     sig: pd.Series | None = None,
+    cool_sig: pd.Series | None = None,
 ) -> Result:
-    """sig: optional fertige Signale (1/0/-1) statt der Standardstrategie."""
+    """sig: optional fertige Signale (1/0/-1) statt der Standardstrategie.
+    cool_sig: Signale der Pausen-Strategien (cooldown_only); ohne sig aus sp berechnet."""
     bp = bp or BacktestParams()
     df = df.reset_index(drop=True)
-    sig = (signals(df, sp) if sig is None else sig).to_numpy()
+    if sig is None:
+        sp_ = sp or StrategyParams()
+        sig = signals(df, sp_)
+        if cool_sig is None and has_cooldown_strategy(sp_):
+            cool_sig = signals(df, sp_, cooldown=True)
+    sig = sig.to_numpy()
+    csig = cool_sig.to_numpy() if cool_sig is not None else None
     o, h, l, c, t = (df[k].to_numpy() for k in ("open", "high", "low", "close", "time"))
     a = atr(df).to_numpy()
 
@@ -155,14 +164,16 @@ def run(
     for i in range(1, len(df)):
         if t[i] // 86400 != day:
             day, day_start = t[i] // 86400, equity
-        prev = sig[i - 1]
+        # In der Pause nach einem Verlust-Stop gelten nur die Pausen-Strategien (kleiner)
+        cooling = in_cooldown(bp, last_loss_stop, t[i])
+        prev = (csig[i - 1] if csig is not None else FLAT) if cooling else sig[i - 1]
         # Signal der Vorkerze zur Eröffnung dieser Kerze umsetzen
         if prev != FLAT:
             if pos and pos.side != prev:
                 close(i, o[i], "signal")
             risk = entry_risk(bp, equity, peak, day_start, t[i])
-            if in_cooldown(bp, last_loss_stop, t[i]):
-                risk = 0.0
+            if cooling:
+                risk *= bp.cooldown_risk_factor
             if pos is None and risk > 0:
                 stop_pct, trail_pct = atr_pcts(bp, a[i - 1], o[i])
                 pos = Position.open("", int(prev), o[i], equity, risk, stop_pct, int(t[i]),
