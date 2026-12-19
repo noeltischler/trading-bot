@@ -100,3 +100,33 @@ def test_cooldown_after_losing_stop_skips_new_entries():
     assert entries == [3, 26]
     res0 = run(df, BacktestParams(fee_pct=0.0, stop_pct=1.0, trail_pct=50.0), sig=sig)
     assert [t.entry_time // 900 for t in res0.trades] == [3, 13]  # ohne Pause sofort wieder drin (Position bleibt offen)
+
+
+def test_pause_strategy_trades_only_during_cooldown_with_smaller_size():
+    from tradingbot.strategy import FLAT
+    closes = [100.0] * 10 + [96.0] + [100.0] * 20
+    df = _frame(closes)
+    sig = pd.Series(FLAT, index=df.index)
+    sig[2] = LONG                      # wird ausgestoppt -> Pause
+    cool = pd.Series(FLAT, index=df.index)
+    cool[5] = LONG                     # vor dem Stop: ignoriert
+    cool[12] = LONG                    # in der Pause: halbe Größe
+    bp = BacktestParams(fee_pct=0.0, stop_pct=1.0, trail_pct=50.0, cooldown_hours=24, cooldown_risk_factor=0.5)
+    res = run(df, bp, sig=sig, cool_sig=cool)
+    assert [t.entry_time // 900 for t in res.trades] == [3, 13]
+    risk0 = res.trades[0].qty * res.trades[0].entry * 0.01
+    risk1 = res.trades[1].qty * res.trades[1].entry * 0.01
+    assert risk1 == pytest.approx(risk0 / 2, rel=0.05)
+
+
+def test_candle_strategy_finds_hammer_at_range_low():
+    from tradingbot.strategy import candle_patterns
+    rows = [(100, 101, 99, 100)] * 25 + [(99, 99.6, 95, 99.5)]  # Hammer am Tief der Spanne
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close"])
+    df["time"], df["volume"] = np.arange(len(df)) * 900, 1.0
+    bull, bear = candle_patterns(df)
+    assert bull.iloc[-1] and not bear.iloc[-1]
+    p = StrategyParams(kind="candle", lookback=20, cooldown_only=True)
+    assert signals(df, p).iloc[-1] == 0                      # normal: nie
+    assert signals(df, p, cooldown=True).iloc[-1] == LONG    # in der Pause: Long
+    assert p.label() == "Kerzen 20 (Pause)"

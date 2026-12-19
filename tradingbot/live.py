@@ -121,7 +121,13 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
                 log.info("%s Stop nachgezogen auf %.2f", coin, pos.stop)
 
         # 2) Signal der gerade geschlossenen Kerze umsetzen
-        sig, source = last_signal(df, cfg.strategy)
+        bp = cfg.backtest_params()
+        now = time.time()
+        # In der Pause nach einem Verlust-Stop gelten nur die Pausen-Strategien (kleinere Größe)
+        cooling = pos is None and in_cooldown(bp, last_loss_stop(account, coin), now)
+        sig, source = last_signal(df, cfg.strategy, cooldown=cooling)
+        if cooling and sig == FLAT and last_signal(df, cfg.strategy)[0] != FLAT:
+            log.info("%s Signal ignoriert: Pause nach Verlust-Stop (%g h)", coin, bp.cooldown_hours)
         if sig != FLAT:
             price = market.last_price(symbol)
             if pos and pos.side != sig:
@@ -130,15 +136,13 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
                          coin, SIDE_NAME[pos.side], price, pnl)
                 tell(notify.closed_text(coin, pos.side == LONG, price, pnl, "signal", account.balance))
                 pos = None
-            bp = cfg.backtest_params()
             peak, day_start = account_marks(account)
-            now = time.time()
             risk = entry_risk(bp, account.balance, peak, day_start, now)
+            if cooling:
+                risk *= bp.cooldown_risk_factor
             event = event_near(now, bp.event_pause_hours, bp.event_pause_hours) if bp.event_pause_hours > 0 else None
             if pos is None and event:
                 log.info("%s Signal ignoriert: Pause wegen Termin „%s“", coin, event)
-            elif pos is None and in_cooldown(bp, last_loss_stop(account, coin), now):
-                log.info("%s Signal ignoriert: Pause nach Verlust-Stop (%g h)", coin, bp.cooldown_hours)
             elif pos is None and risk == 0:
                 log.info("%s Signal ignoriert: Tagesverlust-Grenze erreicht, Pause bis Mitternacht (UTC)", coin)
             elif pos is None and not allow_entries:

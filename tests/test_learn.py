@@ -108,3 +108,19 @@ def test_weekly_keeps_settings_when_nothing_is_clearly_better(tmp_path):
     text = learn.weekly(cfg, acc, frames(cfg, n=900), 1_800_000_000.0)
     assert learn._get(acc, "last")["text"] == text
     assert text.startswith("Wochen-Prüfung") or learn._get(acc, "paper") is not None
+
+
+def test_candidates_include_cooldown_and_pause_candles():
+    cfg = load_config("config.empfohlen.yaml")
+    s = learn.settings_of(cfg)
+    assert s["cooldown_hours"] == 48.0 and "Pause 48 h" in s["label"]
+    cands = learn.candidates(s)
+    assert {c["cooldown_hours"] for c in cands} >= {0.0, 24.0, 48.0, 72.0}
+    with_candle = [c for c in cands if any(x.get("cooldown_only") for x in c["strategy"])]
+    assert with_candle and all(c["cooldown_hours"] > 0 for c in with_candle)
+    # ältere gespeicherte Einstellung ohne Pause bekommt den Wert aus der Config
+    old = {k: v for k, v in s.items() if k != "cooldown_hours"}
+    assert learn._filled(cfg, old)["cooldown_hours"] == 48.0
+    assert learn.same(old, s)
+    applied = learn.apply(cfg, dict(s, cooldown_hours=24.0))
+    assert applied.risk.cooldown_hours == 24.0
