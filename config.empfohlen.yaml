@@ -37,6 +37,7 @@ risk:
   daily_loss_limit_pct: 3    # nach 3 % Tagesverlust keine neuen Trades bis Mitternacht (UTC)
   drawdown_brake_pct: 10     # 10 % unter Höchststand: Risiko pro Trade halbieren
   event_pause_hours: 4       # 4 Stunden vor und nach Fed-, Inflations-, Arbeitsmarkt- und EZB-Terminen keine neuen Trades
+  cooldown_hours: 48         # nach einem Verlust-Stop 48 Stunden kein neuer Trade auf diesem Coin
 
 # Drei Strategien zusammen. Haben mehrere auf derselben Kerze ein Signal, zählt die erste.
 # btc_filter: 200 heißt bei allen: Long nur, wenn Bitcoin über seiner EMA 200 liegt,

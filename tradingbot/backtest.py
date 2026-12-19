@@ -37,6 +37,7 @@ class BacktestParams:
     daily_loss_limit_pct: float = 0.0  # >0: nach so viel % Verlust am Tag keine neuen Trades
     drawdown_brake_pct: float = 0.0    # >0: Risiko halbieren, solange Konto so viel % unter Höchststand
     event_pause_hours: float = 0.0     # >0: so viele Stunden vor und nach wichtigen Wirtschaftsterminen keine neuen Trades
+    cooldown_hours: float = 0.0        # >0: nach einem Verlust-Stop so viele Stunden kein neuer Trade auf dem Coin
 
 
 def entry_risk(bp, equity: float, peak: float, day_start: float, now: float | None = None) -> float:
@@ -48,6 +49,14 @@ def entry_risk(bp, equity: float, peak: float, day_start: float, now: float | No
     if bp.drawdown_brake_pct > 0 and equity < peak * (1 - bp.drawdown_brake_pct / 100):
         return bp.risk_pct / 2
     return bp.risk_pct
+
+
+def in_cooldown(bp, last_loss_stop: float | None, now: float) -> bool:
+    """True, solange nach dem letzten Verlust-Stop dieses Coins die Pause läuft.
+    Nach einer Stop-Serie (z. B. alle Shorts bei einem Sprung nach oben ausgestoppt)
+    springt der Bot so nicht sofort wieder in denselben Zickzack-Markt."""
+    return bool(bp.cooldown_hours > 0 and last_loss_stop is not None
+                and now - last_loss_stop < bp.cooldown_hours * 3600)
 
 
 def atr_pcts(bp, atr_value: float, price: float) -> tuple[float, float]:
@@ -131,10 +140,13 @@ def run(
     trades: list[Trade] = []
     curve = []
     pos: Position | None = None
+    last_loss_stop = None  # Zeitpunkt des letzten Verlust-Stops (für cooldown_hours)
 
     def close(i: int, price: float, reason: str) -> None:
-        nonlocal equity, pos, peak
+        nonlocal equity, pos, peak, last_loss_stop
         pnl = pos.pnl(price, bp.fee_pct)
+        if reason == "stop" and pnl < 0:
+            last_loss_stop = int(t[i])
         equity += pnl
         peak = max(peak, equity)
         trades.append(Trade(pos.side, int(pos.opened_at), pos.entry, int(t[i]), price, pos.qty, pnl, reason))
@@ -149,6 +161,8 @@ def run(
             if pos and pos.side != prev:
                 close(i, o[i], "signal")
             risk = entry_risk(bp, equity, peak, day_start, t[i])
+            if in_cooldown(bp, last_loss_stop, t[i]):
+                risk = 0.0
             if pos is None and risk > 0:
                 stop_pct, trail_pct = atr_pcts(bp, a[i - 1], o[i])
                 pos = Position.open("", int(prev), o[i], equity, risk, stop_pct, int(t[i]),

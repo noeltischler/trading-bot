@@ -208,3 +208,22 @@ def test_merge_gold_account_into_shared(tmp_path):
     assert len(CandleStore(tmp_path / "paper.db").load("GOLD", "1d")) == 2
     assert main(args) == 0  # zweiter Lauf: nichts mehr zu tun
     assert merge_into(tmp_path / "gold.db", acc) == []  # GOLD ist schon da
+
+
+def test_live_step_pauses_coin_after_losing_stop():
+    import dataclasses, time as _time
+    closes = _uptrend_with_fresh_cross()
+    cfg = _cfg()
+    cfg = dataclasses.replace(cfg, risk=dataclasses.replace(cfg.risk, cooldown_hours=48))
+    acc = PaperAccount(":memory:", fee_pct=0.0)
+    # Verlust-Stop vor einer Stunde: neues Signal wird ignoriert
+    acc.open(Position.open("BTC", SHORT, 100.0, acc.balance, 1.0, 1.0, 0))
+    acc.close("BTC", 101.0, "stop", when=int(_time.time()) - 3600)
+    step(cfg, FakeMarket(_frame(closes), price=closes[-1]), acc)
+    assert acc.position("BTC") is None
+    # Ohne Pause (oder nach Ablauf) wird eröffnet
+    acc2 = PaperAccount(":memory:", fee_pct=0.0)
+    acc2.open(Position.open("BTC", SHORT, 100.0, acc2.balance, 1.0, 1.0, 0))
+    acc2.close("BTC", 101.0, "stop", when=int(_time.time()) - 49 * 3600)
+    step(cfg, FakeMarket(_frame(closes), price=closes[-1]), acc2)
+    assert acc2.position("BTC") is not None
