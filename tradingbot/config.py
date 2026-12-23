@@ -51,6 +51,22 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     # Eine Strategie oder mehrere zusammen (Tupel), siehe strategy.signals
     strategy: StrategyParams | tuple[StrategyParams, ...] = field(default_factory=StrategyParams)
+    # Eigene Einstellung einzelner Coins (vom Selbst-Lernen, siehe learn.py): Coin → dict mit
+    # strategy (Liste von Strategie-Blöcken), stop_pct, trailing_stop_pct. Fehlt ein Coin, gilt das Obige.
+    coin_settings: dict = field(default_factory=dict)
+
+    def for_coin(self, coin: str) -> "Config":
+        """Config, mit der dieser Coin handelt (eigene Einstellung, sonst die gemeinsame)."""
+        import dataclasses
+
+        own = self.coin_settings.get(coin)
+        if not own:
+            return self
+        strategies = tuple(StrategyParams(**x) for x in own["strategy"])
+        risk = dataclasses.replace(self.risk, stop_pct=float(own.get("stop_pct", self.risk.stop_pct)),
+                                   trailing_stop_pct=float(own.get("trailing_stop_pct", self.risk.trailing_stop_pct)))
+        return dataclasses.replace(self, strategy=strategies if len(strategies) > 1 else strategies[0], risk=risk,
+                                   coin_settings={})
 
     def backtest_params(self, fee_pct: float | None = None):
         """Risikoregeln aus der Config als BacktestParams (gleich für Backtest und live)."""

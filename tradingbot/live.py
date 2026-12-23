@@ -87,9 +87,12 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
         last_fg = fg.iloc[-1]
         account.set_state("fear_greed", f"{int(last_fg.value)}:{LABELS_DE.get(last_fg.label, last_fg.label)}:{int(last_fg.day_start)}")
     btc = None
-    if uses_btc(cfg.strategy) or cfg.risk.btc_er_min > 0:
+    coin_cfgs = {coin: cfg.for_coin(coin) for coin in cfg.symbols}  # eigene Einstellung je Coin (Selbst-Lernen)
+    if any(uses_btc(c.strategy) for c in coin_cfgs.values()) or cfg.risk.btc_er_min > 0:
         btc = market.closed_candles(cfg.symbols.get("BTC", "BTC/USD"), cfg.timeframe, limit=cfg.live_bars)
-    for coin, symbol in cfg.symbols.items():
+    base_cfg = cfg
+    for coin, symbol in base_cfg.symbols.items():
+        cfg = coin_cfgs[coin]
         df = market.closed_candles(symbol, cfg.timeframe, limit=cfg.live_bars)
         if df.empty:
             continue
@@ -150,7 +153,7 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
                 log.info("%s Signal ignoriert: Tagesverlust-Grenze erreicht, Pause bis Mitternacht (UTC)", coin)
             elif pos is None and not allow_entries:
                 log.info("%s Signal ignoriert: keine neuen Trades (ausgeschaltet)", coin)
-            elif pos is None and own_open(account, cfg) < cfg.risk.max_open_positions:
+            elif pos is None and own_open(account, base_cfg) < cfg.risk.max_open_positions:
                 stop_pct, trail_pct = atr_pcts(bp, float(atr(df).iloc[-1]), price)
                 new = Position.open(coin, sig, price, account.balance, risk, stop_pct, int(time.time()),
                                     bp.take_profit_r, trail_pct, bp.max_position_pct, source)

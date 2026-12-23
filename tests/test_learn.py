@@ -135,3 +135,72 @@ def test_candidates_include_sideways_stop():
     assert learn.apply(cfg, dict(s, btc_er_min=0.0)).risk.btc_er_min == 0.0
     old = {k: v for k, v in s.items() if k not in ("btc_er_min", "cooldown_hours")}
     assert learn._filled(cfg, old)["btc_er_min"] == 0.15
+
+
+def test_coin_settings_apply_only_to_that_coin():
+    cfg = load_config("config.empfohlen.yaml")
+    s = learn.settings_of(cfg)
+    own = {"strategy": [s["strategy"][3]], "stop_pct": 2.5, "trailing_stop_pct": 6.0}
+    c = learn.apply(cfg, dict(s, coins={"XRP": own}))
+    xrp, eth = c.for_coin("XRP"), c.for_coin("ETH")
+    assert xrp.strategy.kind == "breakout" and xrp.risk.stop_pct == 2.5 and xrp.risk.trailing_stop_pct == 6.0
+    assert len(eth.strategy) == 4 and eth.risk.stop_pct == cfg.risk.stop_pct
+    assert xrp.risk.cooldown_hours == cfg.risk.cooldown_hours  # gemeinsame Sicherheitsregeln bleiben
+    assert not learn.same(dict(s, coins={"XRP": own}), s)
+    assert learn.same(dict(s, coins={}), s)
+    assert "eigene Einstellung: XRP" in learn.describe(dict(s, coins={"XRP": own}))
+
+
+def test_coin_candidates_cover_subsets_stop_and_trail():
+    cfg = load_config("config.empfohlen.yaml")
+    shared = learn.shared_of(learn.settings_of(cfg))
+    cands = learn.coin_candidates(shared)
+    assert len(cands) == 15 * 9 - 1          # jede Auswahl der 4 Strategien × 3 Stops × 3 Trails, ohne die gemeinsame
+    assert any(len(c["strategy"]) == 1 for c in cands)
+    assert not any(learn.same_coin(c, shared) for c in cands)
+
+
+def test_coin_pass_gives_own_setting_only_when_clearly_better(monkeypatch):
+    cfg = load_config("config.empfohlen.yaml")
+    shared = learn.shared_of(learn.settings_of(cfg))
+    fr = frames(cfg)
+    target = learn.coin_candidates(shared)[7]
+
+    def fake_eval(cfg_, frames_, s, split, start=0, cache=None):
+        coin = next(iter(frames_))
+        own = (s.get("coins") or {}).get(coin)
+        good = coin == "SOL" and learn.same_coin(own, target)
+        small = coin == "ADA" and own is not None   # nur ein bisschen besser: zählt nicht
+        v = 300 if good else 20 if small else 0
+        return {"train": v, "test": v, "test_pf": 1.4, "train_trades": 30, "test_trades": 15}
+    monkeypatch.setattr(learn, "evaluate", fake_eval)
+    coins, rows = learn.coin_pass(cfg, fr, shared, {}, 0, 0, {})
+    assert list(coins) == ["SOL"] and learn.same_coin(coins["SOL"], target)
+    assert len(rows) == len(cfg.symbols) and next(r for r in rows if r["coin"] == "SOL")["own"]
+    # bestehende eigene Einstellung bleibt, solange sie besser ist und keine andere sie klar schlägt
+    coins2, _ = learn.coin_pass(cfg, fr, shared, {"SOL": coins["SOL"]}, 0, 0, {})
+    assert learn.same_coin(coins2["SOL"], target)
+
+
+def test_weekly_stores_coin_settings_and_dashboard_shows_them(tmp_path, monkeypatch):
+    cfg = load_config("config.empfohlen.yaml")
+    acc = PaperAccount(tmp_path / "paper.db")
+    shared = learn.shared_of(learn.settings_of(cfg))
+    target = learn.coin_candidates(shared)[3]
+
+    def fake_eval(cfg_, frames_, s, split, start=0, cache=None):
+        own = (s.get("coins") or {})
+        v = 400 * sum(1 for c in frames_ if learn.same_coin(own.get(c), target) and c == "DOGE")
+        return {"train": v, "test": v, "test_pf": 1.5, "train_trades": 40, "test_trades": 20}
+    monkeypatch.setattr(learn, "evaluate", fake_eval)
+    text = learn.weekly(cfg, acc, frames(cfg, n=600), 1_800_000_000.0)
+    paper = learn._get(acc, "paper")
+    assert list(paper["coins"]) == ["DOGE"] and "DOGE" in text and "Echtgeld bleibt unverändert" in text
+    assert learn.effective(cfg, acc, "paper").for_coin("DOGE").risk.stop_pct == target["stop_pct"]
+    assert learn.effective(cfg, acc, "live").for_coin("DOGE").risk.stop_pct == cfg.risk.stop_pct
+    page = render(acc)
+    assert "Jeder Coin einzeln" in page and "DOGE" in page
+    # Vorschlag übernehmen bringt die eigenen Coin-Einstellungen mit
+    learn._put(acc, "proposal", dict(paper))
+    learn.accept(acc)
+    assert list(learn._get(acc, "live")["coins"]) == ["DOGE"]

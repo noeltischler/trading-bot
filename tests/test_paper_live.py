@@ -273,3 +273,20 @@ def test_live_step_sideways_stop_blocks_entries_when_btc_zigzags():
     acc2 = PaperAccount(":memory:", fee_pct=0.0)
     step(cfg, TwoCoins(up), acc2)             # Bitcoin im Trend: Trade erlaubt
     assert acc2.position("ETH") is not None
+
+
+def test_live_step_uses_own_coin_setting():
+    # Eigene Coin-Einstellung (Selbst-Lernen): anderer Stop und eine Strategie ohne Signal
+    import dataclasses
+    closes = _uptrend_with_fresh_cross()
+    market = FakeMarket(_frame(closes), price=closes[-1])
+    own = {"strategy": [{"kind": "ema", "fast": 3, "slow": 6, "trend": 10, "rsi_max_long": 100, "rsi_min_short": 0}],
+           "stop_pct": 2.0, "trailing_stop_pct": 3.0}
+    acc = PaperAccount(":memory:", fee_pct=0.0)
+    step(dataclasses.replace(_cfg(), coin_settings={"BTC": own}), market, acc)
+    pos = acc.position("BTC")
+    assert pos and pos.entry - pos.stop == pytest.approx(pos.entry * 0.02)
+    quiet = dict(own, strategy=[{"kind": "breakout", "lookback": 50}])
+    acc2 = PaperAccount(":memory:", fee_pct=0.0)
+    step(dataclasses.replace(_cfg(), coin_settings={"BTC": quiet}), market, acc2)
+    assert acc2.position("BTC") is None
