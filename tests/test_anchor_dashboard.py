@@ -480,3 +480,16 @@ def test_allowed_sides_never_blocks_a_real_signal():
         lo, sh = allowed_sides(df, p)
         assert (sig == LONG).sum() + (sig == SHORT).sum() > 0
         assert lo[sig == LONG].all() and sh[sig == SHORT].all()
+
+
+def test_chart_filters_shows_sideways_stop():
+    import numpy as np
+    import pandas as pd
+    from tradingbot.dashboard import _filter_html, chart_filters
+    from tradingbot.strategy import StrategyParams
+    t = np.arange(300) * 14400
+    coin = pd.DataFrame({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": np.linspace(100, 130, 300), "volume": 1.0})
+    btc = coin.assign(close=[100.0 + (1 if i % 2 else -1) for i in range(300)])
+    f = chart_filters(coin, (StrategyParams(kind="meanrev", btc_filter=200),), btc, (0.15, 20))
+    assert f["er"] is not None and f["er"][0] < 0.15
+    assert "Seitwärts-Stopp" in _filter_html("ETH", f)

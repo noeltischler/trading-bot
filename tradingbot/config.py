@@ -28,6 +28,9 @@ class RiskConfig:
     event_pause_hours: float = 0.0    # so viele Stunden vor und nach Fed-, CPI-, Arbeitsmarkt- und EZB-Terminen keine neuen Trades
     cooldown_hours: float = 0.0       # nach einem Verlust-Stop so viele Stunden keinen neuen Trade auf diesem Coin
     cooldown_risk_factor: float = 0.5  # Größe der Pausen-Strategien (cooldown_only) im Verhältnis zum normalen Risiko
+    btc_er_min: float = 0.0           # Seitwärts-Stopp: keine neuen Trades, solange die Effizienz von Bitcoin
+                                      # (Kaufman, er_period Kerzen) nicht über diesem Wert liegt (z. B. 0.15, 0 = aus)
+    er_period: int = 20
 
 
 @dataclass
@@ -61,6 +64,7 @@ class Config:
             max_position_pct=r.max_position_pct, daily_loss_limit_pct=r.daily_loss_limit_pct,
             drawdown_brake_pct=r.drawdown_brake_pct, event_pause_hours=r.event_pause_hours,
             cooldown_hours=r.cooldown_hours, cooldown_risk_factor=r.cooldown_risk_factor,
+            btc_er_min=r.btc_er_min, er_period=r.er_period,
         )
 
 

@@ -248,3 +248,28 @@ def test_live_step_uses_pause_strategy_with_half_size():
     pos = acc2.position("BTC")
     assert pos is not None
     assert pos.qty * (pos.entry - pos.stop) == pytest.approx(acc2.balance * 0.005, rel=0.01)
+
+
+def test_live_step_sideways_stop_blocks_entries_when_btc_zigzags():
+    import dataclasses
+    closes = _uptrend_with_fresh_cross()
+    up = _frame(closes)
+    zigzag = _frame([100.0 + (2 if i % 2 else -2) for i in range(len(closes))])
+
+    class TwoCoins(FakeMarket):
+        def __init__(self, btc):
+            super().__init__(up, closes[-1])
+            self.btc = btc
+
+        def closed_candles(self, symbol, timeframe, limit=400):
+            return self.btc if symbol == "BTC/USD" else up
+
+    cfg = _cfg()
+    cfg.symbols = {"BTC": "BTC/USD", "ETH": "ETH/USD"}
+    cfg = dataclasses.replace(cfg, risk=dataclasses.replace(cfg.risk, btc_er_min=0.15, er_period=20))
+    acc = PaperAccount(":memory:", fee_pct=0.0)
+    step(cfg, TwoCoins(zigzag), acc)
+    assert acc.position("ETH") is None        # Bitcoin im Zickzack: kein neuer Trade
+    acc2 = PaperAccount(":memory:", fee_pct=0.0)
+    step(cfg, TwoCoins(up), acc2)             # Bitcoin im Trend: Trade erlaubt
+    assert acc2.position("ETH") is not None

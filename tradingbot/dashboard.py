@@ -23,7 +23,7 @@ import pandas as pd
 
 from tradingbot.paper import PaperAccount
 from tradingbot.storage import CandleStore
-from tradingbot.indicators import ema
+from tradingbot.indicators import efficiency_ratio, ema
 from tradingbot.strategy import LONG, StrategyParams, allowed_sides, uses_trend_ema, with_btc
 
 
@@ -966,18 +966,18 @@ def _strategy_list(strategy) -> list[StrategyParams]:
     return [x for x in items if not x.cooldown_only]  # Pausen-Strategien handeln nur kurz nach einem Verlust-Stop
 
 
-def chart_filters(df: pd.DataFrame, strategy, btc: pd.DataFrame | None = None) -> dict:
+def chart_filters(df: pd.DataFrame, strategy, btc: pd.DataFrame | None = None, er: tuple | None = None) -> dict:
     """Was der Bot für Long/Short prüft, fürs Chart: Trend-EMA-Linien des Coins,
     BTC-Filter als Streifen und die Freigabe je Strategie auf der letzten Kerze.
     df: alle gespeicherten Kerzen des Coins (die EMA braucht Vorlauf)."""
     items = _strategy_list(strategy)
-    out = {"lines": [], "zone": None, "rows": [], "btc": None, "coin_ema": []}
+    out = {"lines": [], "zone": None, "rows": [], "btc": None, "coin_ema": [], "er": None}
     if df.empty or not items:
         return out
     btc_len = sorted({x.btc_filter for x in items if x.btc_filter > 0})
-    if btc_len and btc is not None and not btc.empty:
+    if btc is not None and not btc.empty and (btc_len or (er and er[0] > 0)):
         df = with_btc(df, btc)
-    else:
+    if "btc_close" not in df:
         btc_len = []
     for n in sorted({x.trend for x in items if uses_trend_ema(x)} | {x.ema_filter for x in items if x.ema_filter > 0}):
         out["lines"].append((f"EMA {n}", ema(df["close"], n), "" if not out["lines"] else "btc"))
@@ -994,6 +994,9 @@ def chart_filters(df: pd.DataFrame, strategy, btc: pd.DataFrame | None = None) -
     for n in sorted({x.trend for x in items if uses_trend_ema(x)}):
         e = ema(tail["close"], n).iloc[-1]
         out["coin_ema"].append((n, float(last.close), None if pd.isna(e) else float(e)))
+    if er and er[0] > 0 and "btc_close" in tail:
+        v = efficiency_ratio(tail["btc_close"], int(er[1])).iloc[-1]
+        out["er"] = (None if pd.isna(v) else float(v), float(er[0]))
     for x in items:
         lo, sh = allowed_sides(tail, x)
         needs = []
@@ -1025,6 +1028,17 @@ def _filter_html(coin: str, f: dict) -> str:
         verdict = "" if e is None else (" → BTC-Filter erlaubt <b class='up'>Long</b>" if price > e else " → BTC-Filter erlaubt <b class='down'>Short</b>")
         parts.append(f"<p style='margin:0 0 6px'>Bitcoin {_money(price)} $ liegt {where(price, e)} seiner EMA {n}"
                      f"{f' ({_money(e)} $)' if e else ''}{verdict}.</p>")
+    if f.get("er"):
+        v, lim = f["er"]
+        if v is None:
+            parts.append("<p style='margin:0 0 6px'>Seitwärts-Stopp: <span class='muted'>noch zu wenig Kurse</span></p>")
+        elif v > lim:
+            parts.append(f"<p style='margin:0 0 6px'>Bitcoin läuft im Trend (Effizienz {_money(v)} über {_money(lim)}) → "
+                         "<b class='up'>neue Trades erlaubt</b>.</p>")
+        else:
+            parts.append(f"<p style='margin:0 0 6px'>Bitcoin läuft seitwärts im Zickzack (Effizienz {_money(v)}, "
+                         f"nötig über {_money(lim)}) → <b class='down'>Seitwärts-Stopp: keine neuen Trades</b>, "
+                         "offene Positionen laufen weiter.</p>")
     for n, price, e in f["coin_ema"]:
         if coin == "BTC" and f["btc"] and f["btc"][0] == n:
             continue  # auf dem Bitcoin-Chart ist das dieselbe Linie
@@ -1044,8 +1058,9 @@ def _filter_html(coin: str, f: dict) -> str:
 def render_chart(account: PaperAccount, candles: CandleStore, coins: list[str], timeframe: str,
                  coin: str | None = None, range_key: str | None = None, title: str = "Trading-Bot",
                  now: int | None = None, trade_id: int | None = None, timeframes: dict | None = None,
-                 strategies: dict | None = None) -> str:
-    """strategies: Coin → Strategie(n), mit der der Bot gerade handelt (für EMA-Linie und Freigabe)."""
+                 strategies: dict | None = None, er_settings: dict | None = None) -> str:
+    """strategies: Coin → Strategie(n), mit der der Bot gerade handelt (für EMA-Linie und Freigabe).
+    er_settings: Coin → (btc_er_min, er_period) für den Seitwärts-Stopp."""
     all_trades = account.trades()
     focus = next((t for t in all_trades if t["id"] == trade_id), None) if trade_id is not None else None
     coins = coins or sorted({t["coin"] for t in all_trades} | set(account.positions()))
@@ -1070,9 +1085,10 @@ def render_chart(account: PaperAccount, candles: CandleStore, coins: list[str], 
     strategy = (strategies or {}).get(coin)
     if strategy is not None:  # EMA braucht Vorlauf: alle gespeicherten Kerzen laden, danach zuschneiden
         full = candles.load(coin, timeframe)
-        needs_btc = any(x.btc_filter > 0 for x in _strategy_list(strategy))
+        er = (er_settings or {}).get(coin)
+        needs_btc = any(x.btc_filter > 0 for x in _strategy_list(strategy)) or bool(er and er[0] > 0)
         btc = candles.load("BTC", timeframe) if needs_btc else None
-        filters = chart_filters(full, strategy, btc)
+        filters = chart_filters(full, strategy, btc, er)
         keep = (full.time >= since) & ((full.time <= until) if until is not None else True)
         df = full[keep].reset_index(drop=True)
         lines = [(label, v[keep], cls) for label, v, cls in filters["lines"]]
@@ -1853,8 +1869,9 @@ def bot_switch(bots: list[Bot], current: Bot) -> str:
     return f'<nav class="tabs bots">{links}</nav>'
 
 
-def _strategies(bot: Bot, account) -> dict:
-    """Coin → Strategie(n), mit denen dieses Konto gerade handelt (gelernte Einstellung eingerechnet)."""
+def _strategies(bot: Bot, account, er_out: dict | None = None) -> dict:
+    """Coin → Strategie(n), mit denen dieses Konto gerade handelt (gelernte Einstellung eingerechnet).
+    er_out: wird mit Coin → (btc_er_min, er_period) gefüllt."""
     from tradingbot import learn
 
     out = {}
@@ -1865,6 +1882,8 @@ def _strategies(bot: Bot, account) -> dict:
         except Exception:  # kaputte gespeicherte Einstellung: dann config.yaml zeigen
             pass
         out[coin] = cfg.strategy
+        if er_out is not None:
+            er_out[coin] = (cfg.risk.btc_er_min, cfg.risk.er_period)
     return out
 
 
@@ -1881,9 +1900,11 @@ def page_for(bots: list[Bot], bot: Bot, path: str, query: dict, wallet: str | No
             candles = CandleStore(bot.candles_db or bot.db_path)
             try:
                 trade = arg("trade")
+                er_settings: dict = {}
+                strategies = _strategies(bot, account, er_settings)
                 page = render_chart(account, candles, bot.coins, bot.timeframe, arg("coin"), arg("range"), bot.title,
                                     trade_id=int(trade) if trade and trade.isdigit() else None,
-                                    timeframes=bot.timeframes, strategies=_strategies(bot, account))
+                                    timeframes=bot.timeframes, strategies=strategies, er_settings=er_settings)
             finally:
                 candles.close()
         elif path == "/trades":

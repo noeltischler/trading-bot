@@ -124,3 +124,14 @@ def test_candidates_include_cooldown_and_pause_candles():
     assert learn.same(old, s)
     applied = learn.apply(cfg, dict(s, cooldown_hours=24.0))
     assert applied.risk.cooldown_hours == 24.0
+
+
+def test_candidates_include_sideways_stop():
+    cfg = load_config("config.empfohlen.yaml")
+    s = learn.settings_of(cfg)
+    assert s["btc_er_min"] == 0.15 and "Seitwärts-Stopp 0.15".replace(".", ",") in s["label"]
+    cands = learn.candidates(s)
+    assert {c["btc_er_min"] for c in cands} >= {0.0, 0.12, 0.15, 0.18}
+    assert learn.apply(cfg, dict(s, btc_er_min=0.0)).risk.btc_er_min == 0.0
+    old = {k: v for k, v in s.items() if k not in ("btc_er_min", "cooldown_hours")}
+    assert learn._filled(cfg, old)["btc_er_min"] == 0.15

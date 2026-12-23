@@ -4,8 +4,9 @@ Ablauf (täglich per Zeitplan: python -m tradingbot learn):
 1. Einmal pro Woche testet der Bot Varianten seiner aktuellen Einstellung auf dem
    letzten Jahr: Stop, Trailing, Seitwärts-Erkennung für RSI-2, je eine Strategie
    weglassen, Pause nach Verlust-Stop (0/24/48/72 h) und kleine Kerzenmuster-Trades
-   in der Seitwärtsphase während dieser Pause. Gerechnet wird getrennt nach Lernzeitraum (erste 2/3) und Testzeitraum
-   (letztes 1/3).
+   in der Seitwärtsphase während dieser Pause, Seitwärts-Stopp (BTC-Effizienz
+   0/0,12/0,15/0,18). Gerechnet wird getrennt nach Lernzeitraum (erste 2/3) und
+   Testzeitraum (letztes 1/3).
 2. Eine Variante wird nur übernommen, wenn sie in BEIDEN Zeiträumen klar besser ist
    als die laufende Einstellung, und zwar zuerst nur fürs Übungskonto.
 3. Läuft sie dort mindestens 14 Tage besser als die Echtgeld-Einstellung, schlägt
@@ -47,6 +48,7 @@ STOP_RANGE = (1.5, 6.0)
 TRAIL_RANGE = (2.0, 10.0)
 HISTORY_MAX = 50
 COOLDOWN_CHOICES = (0.0, 24.0, 48.0, 72.0)
+ER_CHOICES = (0.0, 0.12, 0.15, 0.18)   # Seitwärts-Stopp: BTC-Effizienz (20 Kerzen) mindestens
 # Pausen-Strategie: Umkehr-Kerze am Rand der Spanne, nur bei schwachem Trend, nur in der Pause
 PAUSE_CANDLE = {"kind": "candle", "lookback": 20, "adx_max": 25.0, "cooldown_only": True}
 
@@ -63,7 +65,7 @@ def settings_of(cfg: Config) -> dict:
     strategies = [{k: v for k, v in dataclasses.asdict(sp).items() if k == "kind" or v != getattr(default, k)}
                   for sp in _as_tuple(cfg.strategy)]
     s = {"strategy": strategies, "stop_pct": cfg.risk.stop_pct, "trailing_stop_pct": cfg.risk.trailing_stop_pct,
-         "cooldown_hours": float(cfg.risk.cooldown_hours)}
+         "cooldown_hours": float(cfg.risk.cooldown_hours), "btc_er_min": float(cfg.risk.btc_er_min)}
     s["label"] = describe(s)
     return s
 
@@ -71,6 +73,7 @@ def settings_of(cfg: Config) -> dict:
 def describe(s: dict) -> str:
     strategies = tuple(StrategyParams(**x) for x in s["strategy"])
     pause = f" · Pause {s['cooldown_hours']:g} h" if s.get("cooldown_hours") else ""
+    pause += f" · Seitwärts-Stopp {s['btc_er_min']:g}" if s.get("btc_er_min") else ""
     return (f"{strategy_label(strategies)} · Stop {s['stop_pct']:g} % · Trail {s['trailing_stop_pct']:g} %{pause}"
             .replace(".", ","))
 
@@ -78,8 +81,9 @@ def describe(s: dict) -> str:
 def same(a: dict | None, b: dict | None) -> bool:
     # Ältere gespeicherte Einstellungen kennen keine Pause: dann zählt sie beim Vergleich nicht
     keys = ["strategy", "stop_pct", "trailing_stop_pct"]
-    if a is not None and b is not None and "cooldown_hours" in a and "cooldown_hours" in b:
-        keys.append("cooldown_hours")
+    for k in ("cooldown_hours", "btc_er_min"):
+        if a is not None and b is not None and k in a and k in b:
+            keys.append(k)
 
     def core(s):
         return None if s is None else json.dumps({k: s[k] for k in keys}, sort_keys=True)
@@ -92,7 +96,8 @@ def apply(cfg: Config, s: dict | None) -> Config:
         return cfg
     strategies = tuple(StrategyParams(**x) for x in s["strategy"])
     risk = dataclasses.replace(cfg.risk, stop_pct=float(s["stop_pct"]), trailing_stop_pct=float(s["trailing_stop_pct"]),
-                               cooldown_hours=float(s.get("cooldown_hours", cfg.risk.cooldown_hours)))
+                               cooldown_hours=float(s.get("cooldown_hours", cfg.risk.cooldown_hours)),
+                               btc_er_min=float(s.get("btc_er_min", cfg.risk.btc_er_min)))
     return dataclasses.replace(cfg, strategy=strategies if len(strategies) > 1 else strategies[0], risk=risk)
 
 
@@ -114,8 +119,8 @@ def _put(account, key: str, value) -> None:
 
 def _filled(cfg: Config, s: dict | None) -> dict | None:
     """Ältere gespeicherte Einstellungen ohne Pause: Wert aus config.yaml ergänzen."""
-    if s is not None and "cooldown_hours" not in s:
-        s = dict(s, cooldown_hours=float(cfg.risk.cooldown_hours))
+    if s is not None and ("cooldown_hours" not in s or "btc_er_min" not in s):
+        s = dict({"cooldown_hours": float(cfg.risk.cooldown_hours), "btc_er_min": float(cfg.risk.btc_er_min)}, **s)
         s["label"] = describe(s)
     return s
 
@@ -156,10 +161,11 @@ def candidates(s: dict) -> list[dict]:
     out, seen = [], set()
 
     cool = float(s.get("cooldown_hours", 0.0))
+    er_now = float(s.get("btc_er_min", 0.0))
 
-    def add(strategies, st, tr, cd=None):
+    def add(strategies, st, tr, cd=None, er=None):
         c = {"strategy": strategies, "stop_pct": st, "trailing_stop_pct": tr,
-             "cooldown_hours": cool if cd is None else cd}
+             "cooldown_hours": cool if cd is None else cd, "btc_er_min": er_now if er is None else er}
         if not c["cooldown_hours"]:  # ohne Pause handelt eine Pausen-Strategie nie
             c["strategy"] = [x for x in strategies if not x.get("cooldown_only")] or strategies
         key = json.dumps(c, sort_keys=True)
@@ -184,6 +190,9 @@ def candidates(s: dict) -> list[dict]:
         add(base, stop, trail, cd)
         if cd:
             add(base + [dict(PAUSE_CANDLE)], stop, trail, cd)
+    # Seitwärts-Stopp: keine neuen Trades, solange Bitcoin im Zickzack läuft
+    for er in ER_CHOICES:
+        add(s["strategy"], stop, trail, er=er)
     return out
 
 

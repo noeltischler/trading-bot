@@ -13,7 +13,7 @@ import time
 import pandas as pd
 
 from tradingbot.anchor import anchor_due_days
-from tradingbot.backtest import atr_pcts, entry_risk, in_cooldown
+from tradingbot.backtest import atr_pcts, entry_risk, in_cooldown, sideways_stop
 from tradingbot import news, notify
 from tradingbot.config import Config
 from tradingbot.events import event_near, upcoming_gap
@@ -87,7 +87,7 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
         last_fg = fg.iloc[-1]
         account.set_state("fear_greed", f"{int(last_fg.value)}:{LABELS_DE.get(last_fg.label, last_fg.label)}:{int(last_fg.day_start)}")
     btc = None
-    if uses_btc(cfg.strategy):
+    if uses_btc(cfg.strategy) or cfg.risk.btc_er_min > 0:
         btc = market.closed_candles(cfg.symbols.get("BTC", "BTC/USD"), cfg.timeframe, limit=cfg.live_bars)
     for coin, symbol in cfg.symbols.items():
         df = market.closed_candles(symbol, cfg.timeframe, limit=cfg.live_bars)
@@ -140,9 +140,12 @@ def step(cfg: Config, market, account: PaperAccount, chart: CandleStore | None =
             risk = entry_risk(bp, account.balance, peak, day_start, now)
             if cooling:
                 risk *= bp.cooldown_risk_factor
+            chop = None if cooling else sideways_stop(bp, df)
             event = event_near(now, bp.event_pause_hours, bp.event_pause_hours) if bp.event_pause_hours > 0 else None
             if pos is None and event:
                 log.info("%s Signal ignoriert: Pause wegen Termin „%s“", coin, event)
+            elif pos is None and chop is not None and chop[-1]:
+                log.info("%s Signal ignoriert: Seitwärtsphase (Bitcoin-Effizienz nicht über %g)", coin, bp.btc_er_min)
             elif pos is None and risk == 0:
                 log.info("%s Signal ignoriert: Tagesverlust-Grenze erreicht, Pause bis Mitternacht (UTC)", coin)
             elif pos is None and not allow_entries:
