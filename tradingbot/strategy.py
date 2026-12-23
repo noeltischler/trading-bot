@@ -298,6 +298,36 @@ def label(p: "StrategyParams | tuple | list") -> str:
     return " + ".join(x.label() for x in p) if isinstance(p, (list, tuple)) else p.label()
 
 
+def uses_trend_ema(p: StrategyParams) -> bool:
+    """Braucht die Strategie den Kurs des Coins über (Long) bzw. unter (Short) seiner Trend-EMA?"""
+    return p.kind in ("ema", "breakout", "meanrev") or (
+        p.kind in ("fvg", "fib", "sweep", "squeeze", "holygrail") and p.use_trend)
+
+
+def allowed_sides(df: pd.DataFrame, p: StrategyParams) -> tuple[pd.Series, pd.Series]:
+    """Richtungsfilter einer Strategie je Kerze, ohne das Einstiegsmuster selbst:
+    (darf Long eröffnen, darf Short eröffnen). Berücksichtigt Trend-EMA des Coins,
+    ema_filter, BTC-Filter, Seitwärts-Erkennung (range_adx) und allow_short, genau
+    wie signals(). Fürs Chart im Dashboard."""
+    close = df["close"]
+    side = (adx(df) < p.range_adx).fillna(False) if p.range_adx > 0 else pd.Series(False, index=df.index)
+    long_ = pd.Series(True, index=df.index)
+    short = pd.Series(True, index=df.index)
+    if uses_trend_ema(p):
+        t = ema(close, p.trend)
+        long_, short = long_ & ((close > t) | side), short & ((close < t) | side)
+    if p.ema_filter > 0:
+        e = ema(close, p.ema_filter)
+        long_, short = long_ & ((close > e) | side), short & ((close < e) | side)
+    if p.btc_filter > 0 and "btc_close" in df:
+        b = df["btc_close"]
+        e = ema(b, p.btc_filter)
+        long_, short = long_ & ((b > e) | side), short & ((b < e) | side)
+    if not p.allow_short:
+        short = pd.Series(False, index=df.index)
+    return long_, short
+
+
 def _pick(p, cooldown: bool) -> list:
     """Strategien für den normalen Betrieb oder (cooldown=True) für die Pause nach einem Verlust-Stop."""
     return [x for x in (p if isinstance(p, (list, tuple)) else [p]) if x.cooldown_only == cooldown]
