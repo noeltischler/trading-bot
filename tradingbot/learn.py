@@ -7,6 +7,9 @@ Ablauf (täglich per Zeitplan: python -m tradingbot learn):
    in der Seitwärtsphase während dieser Pause, Seitwärts-Stopp (BTC-Effizienz
    0/0,12/0,15/0,18). Gerechnet wird getrennt nach Lernzeitraum (erste 2/3) und
    Testzeitraum (letztes 1/3).
+   Danach prüft er jeden Coin einzeln: Welche der Strategien, welcher Stop und welches
+   Trailing passen zu genau diesem Chart? Ein Coin bekommt eine eigene Einstellung nur,
+   wenn sie für ihn in BEIDEN Zeiträumen klar besser ist als die gemeinsame.
 2. Eine Variante wird nur übernommen, wenn sie in BEIDEN Zeiträumen klar besser ist
    als die laufende Einstellung, und zwar zuerst nur fürs Übungskonto.
 3. Läuft sie dort mindestens 14 Tage besser als die Echtgeld-Einstellung, schlägt
@@ -22,6 +25,9 @@ Gespeichert wird im Übungskonto (state):
   learn:history   Verlauf (JSON-Liste)
   learn:last_opt  Zeitpunkt der letzten Wochen-Prüfung
   learn:last      Ergebnis der letzten Prüfung (für das Dashboard)
+  learn:coins     Ergebnis der letzten Prüfung je Coin (für das Dashboard)
+
+Eigene Einstellungen einzelner Coins stehen in der Einstellung unter "coins".
 """
 
 from __future__ import annotations
@@ -50,6 +56,8 @@ HISTORY_MAX = 50
 COOLDOWN_CHOICES = (0.0, 24.0, 48.0, 72.0)
 ER_CHOICES = (0.0, 0.12, 0.15, 0.18)   # Seitwärts-Stopp: BTC-Effizienz (20 Kerzen) mindestens
 # Pausen-Strategie: Umkehr-Kerze am Rand der Spanne, nur bei schwachem Trend, nur in der Pause
+COIN_MARGIN_PCT = 0.5   # eigene Coin-Einstellung: so viel % (vom Startkapital) besser als die gemeinsame, in beiden Zeiträumen
+COIN_MIN_TEST_TRADES = 5
 PAUSE_CANDLE = {"kind": "candle", "lookback": 20, "adx_max": 25.0, "cooldown_only": True}
 
 
@@ -74,8 +82,14 @@ def describe(s: dict) -> str:
     strategies = tuple(StrategyParams(**x) for x in s["strategy"])
     pause = f" · Pause {s['cooldown_hours']:g} h" if s.get("cooldown_hours") else ""
     pause += f" · Seitwärts-Stopp {s['btc_er_min']:g}" if s.get("btc_er_min") else ""
+    own = f" · eigene Einstellung: {', '.join(sorted(s['coins']))}" if s.get("coins") else ""
     return (f"{strategy_label(strategies)} · Stop {s['stop_pct']:g} % · Trail {s['trailing_stop_pct']:g} %{pause}"
-            .replace(".", ","))
+            .replace(".", ",") + own)
+
+
+def describe_coin(c: dict) -> str:
+    strategies = tuple(StrategyParams(**x) for x in c["strategy"])
+    return f"{strategy_label(strategies)} · Stop {c['stop_pct']:g} % · Trail {c['trailing_stop_pct']:g} %".replace(".", ",")
 
 
 def same(a: dict | None, b: dict | None) -> bool:
@@ -86,7 +100,11 @@ def same(a: dict | None, b: dict | None) -> bool:
             keys.append(k)
 
     def core(s):
-        return None if s is None else json.dumps({k: s[k] for k in keys}, sort_keys=True)
+        if s is None:
+            return None
+        coins = {c: {k: v for k, v in x.items() if k in ("strategy", "stop_pct", "trailing_stop_pct")}
+                 for c, x in (s.get("coins") or {}).items()}
+        return json.dumps({k: s[k] for k in keys} | {"coins": coins}, sort_keys=True)
     return core(a) == core(b)
 
 
@@ -98,7 +116,8 @@ def apply(cfg: Config, s: dict | None) -> Config:
     risk = dataclasses.replace(cfg.risk, stop_pct=float(s["stop_pct"]), trailing_stop_pct=float(s["trailing_stop_pct"]),
                                cooldown_hours=float(s.get("cooldown_hours", cfg.risk.cooldown_hours)),
                                btc_er_min=float(s.get("btc_er_min", cfg.risk.btc_er_min)))
-    return dataclasses.replace(cfg, strategy=strategies if len(strategies) > 1 else strategies[0], risk=risk)
+    return dataclasses.replace(cfg, strategy=strategies if len(strategies) > 1 else strategies[0], risk=risk,
+                               coin_settings=dict(s.get("coins") or {}))
 
 
 def _get(account, key: str):
@@ -200,12 +219,14 @@ def evaluate(cfg: Config, frames: dict[str, pd.DataFrame], s: dict, split: int, 
              cache: dict | None = None) -> dict:
     """Ergebnis einer Einstellung über alle Coins, getrennt vor/ab split (Unix-Sekunden).
     Gezählt werden nur Trades, die ab start eröffnet wurden."""
-    c = apply(cfg, s)
-    bp = c.backtest_params()
+    base = apply(cfg, s)
     cache = {} if cache is None else cache
-    skey = json.dumps(s["strategy"], sort_keys=True)
     train, test = [], []
     for coin, df in frames.items():
+        c = base.for_coin(coin)
+        bp = c.backtest_params()
+        own = (s.get("coins") or {}).get(coin)
+        skey = json.dumps(own["strategy"] if own else s["strategy"], sort_keys=True)
         if (coin, skey) not in cache:
             cool = signals(df, c.strategy, cooldown=True) if has_cooldown_strategy(c.strategy) else None
             cache[(coin, skey)] = (signals(df, c.strategy), cool)
@@ -265,31 +286,131 @@ def load_frames(cfg: Config, days: int = 365, market=None) -> dict[str, pd.DataF
 
 # ---- Ablauf -----------------------------------------------------------------
 
+SHARED_KEYS = ("strategy", "stop_pct", "trailing_stop_pct", "cooldown_hours", "btc_er_min")
+
+
+def shared_of(s: dict) -> dict:
+    """Nur die gemeinsame Einstellung (ohne eigene Einstellungen der Coins)."""
+    out = {k: s[k] for k in SHARED_KEYS if k in s}
+    out["label"] = describe(out)
+    return out
+
+
+def coin_candidates(shared: dict, own: dict | None = None) -> list[dict]:
+    """Eigene Varianten für einen Coin: welche der gemeinsamen Strategien (jede Auswahl),
+    Stop und Trailing rund um die gemeinsamen Werte. Pausen-Strategien bleiben immer dabei."""
+    from itertools import combinations
+
+    normal = [x for x in shared["strategy"] if not x.get("cooldown_only")]
+    pause = [x for x in shared["strategy"] if x.get("cooldown_only")]
+    stop, trail = float(shared["stop_pct"]), float(shared["trailing_stop_pct"])
+    stops = sorted({_clamp(stop * f, STOP_RANGE) for f in (0.8, 1.0, 1.25)})
+    trails = sorted({_clamp(trail + d, TRAIL_RANGE) for d in (-1.0, 0.0, 1.0)})
+    out, seen = [], set()
+
+    def add(c):
+        key = json.dumps({k: c[k] for k in ("strategy", "stop_pct", "trailing_stop_pct")}, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(dict(c, label=describe_coin(c)))
+
+    seen.add(json.dumps({"strategy": shared["strategy"], "stop_pct": stop, "trailing_stop_pct": trail}, sort_keys=True))
+    if own:
+        add({k: own[k] for k in ("strategy", "stop_pct", "trailing_stop_pct")})
+    for n in range(len(normal), 0, -1):
+        for sub in combinations(normal, n):
+            for st in stops:
+                for tr in trails:
+                    add({"strategy": [dict(x) for x in sub] + [dict(x) for x in pause], "stop_pct": st,
+                         "trailing_stop_pct": tr})
+    return out
+
+
+def coin_pass(cfg: Config, frames: dict[str, pd.DataFrame], shared: dict, current: dict, split: int, start: int,
+              cache: dict) -> tuple[dict, list[dict]]:
+    """Prüft jeden Coin einzeln. Ergebnis: (eigene Einstellungen je Coin, Tabelle fürs Dashboard).
+    Ein Coin bekommt eine eigene Einstellung nur, wenn sie für ihn in Lern- UND Testzeitraum
+    mindestens COIN_MARGIN_PCT besser ist als die gemeinsame, mit Profitfaktor ab MIN_TEST_PF.
+    Eine bestehende eigene Einstellung bleibt, solange sie besser ist als die gemeinsame und
+    keine andere sie wieder klar schlägt (damit der Bot nicht jede Woche hin und her springt)."""
+    margin = COIN_MARGIN_PCT / 100 * cfg.start_equity
+    out, rows = {}, []
+    for coin, df in frames.items():
+        one = {coin: df}
+        g = evaluate(cfg, one, shared, split, start, cache)
+        own = current.get(coin)
+        best, best_r, best_gain, own_r = None, None, 0.0, None
+        for c in coin_candidates(shared, own):
+            r = evaluate(cfg, one, dict(shared, coins={coin: c}), split, start, cache)
+            gain = min(r["train"] - g["train"], r["test"] - g["test"])
+            ok = (r["test_pf"] or 0) >= MIN_TEST_PF and r["test_trades"] >= COIN_MIN_TEST_TRADES
+            if own and same_coin(c, own):
+                own_r = (r, gain, ok)
+            if ok and gain >= margin and gain > best_gain:
+                best, best_r, best_gain = c, r, gain
+        keep = own_r is not None and own_r[2] and own_r[1] > 0
+        if keep and (best is None or same_coin(best, own) or
+                     min(best_r["train"] - own_r[0]["train"], best_r["test"] - own_r[0]["test"]) < margin):
+            best, best_r = dict(own, label=describe_coin(own)), own_r[0]
+        if best is not None:
+            out[coin] = {k: best[k] for k in ("strategy", "stop_pct", "trailing_stop_pct", "label")}
+        rows.append({"coin": coin, "shared": g, "own": best["label"] if best else None, "own_result": best_r})
+    return out, rows
+
+
+def same_coin(a: dict | None, b: dict | None) -> bool:
+    def core(x):
+        return None if not x else json.dumps({k: x[k] for k in ("strategy", "stop_pct", "trailing_stop_pct")}, sort_keys=True)
+    return core(a) == core(b)
+
+
 def weekly(cfg: Config, account, frames: dict[str, pd.DataFrame], now: float, notify_fn=None) -> str:
-    """Varianten testen und eine klar bessere fürs Übungskonto übernehmen."""
+    """Varianten testen und eine klar bessere fürs Übungskonto übernehmen: zuerst die
+    gemeinsame Einstellung, danach eigene Einstellungen für einzelne Coins."""
     current = _filled(cfg, _get(account, "paper")) or settings_of(cfg)
     t0 = max(int(df["time"].iloc[0]) for df in frames.values())
     t1 = min(int(df["time"].iloc[-1]) for df in frames.values())
     start = t0 + 60 * 86400                   # Anlaufzeit für die Indikatoren
     split = start + int((t1 - start) * 2 / 3)
     cache: dict = {}
-    results = [(c, evaluate(cfg, frames, c, split, start, cache)) for c in candidates(current)]
+    results = [(c, evaluate(cfg, frames, c, split, start, cache)) for c in candidates(shared_of(current))]
     margin = MARGIN_PCT / 100 * cfg.start_equity
     best = pick(results, margin)
     cur = results[0][1]
+    shared = best[0] if best else results[0][0]
+    coins, rows = coin_pass(cfg, frames, shared, current.get("coins") or {}, split, start, cache)
     _put(account, "last_opt", int(now))
-    if best is None:
-        text = (f"Wochen-Prüfung: {len(results) - 1} Varianten getestet, keine klar besser. "
-                f"Aktuell: Lernzeitraum {cur['train']:+.0f} $, Test {cur['test']:+.0f} $.")
+    _put(account, "coins", {"time": int(now), "rows": rows})
+    old_coins = current.get("coins") or {}
+    changes = []
+    for coin in frames:
+        a, b = old_coins.get(coin), coins.get(coin)
+        if not same_coin(a, b):
+            changes.append(f"{coin}: {b['label'] if b else 'wieder gemeinsame Einstellung'}")
+    own_txt = (f" Eigene Einstellung: {', '.join(sorted(coins))}." if coins else " Alle Coins nutzen die gemeinsame Einstellung.")
+    if best is None and not changes:
+        text = (f"Wochen-Prüfung: {len(results) - 1} gemeinsame Varianten und jeden Coin einzeln getestet, "
+                f"nichts klar besser. Aktuell: Lernzeitraum {cur['train']:+.0f} $, Test {cur['test']:+.0f} $.{own_txt}")
         _put(account, "last", {"time": int(now), "text": text})
         _log(account, text, now)
         return text
-    s, r = best
-    new = dict(s, since=int(now), prev=current, result=r, before=cur)
+    new_s = {k: shared[k] for k in SHARED_KEYS if k in shared}
+    if coins:
+        new_s["coins"] = coins
+    new_s["label"] = describe(new_s)
+    total_before = evaluate(cfg, frames, current, split, start, cache)
+    total_after = evaluate(cfg, frames, new_s, split, start, cache)
+    new = dict(new_s, since=int(now), prev=current, result=total_after, before=total_before)
     _put(account, "paper", new)
     _put(account, "proposal", None)  # alter Vorschlag passt nicht mehr zur neuen Einstellung
-    text = (f"Übungskonto nutzt jetzt: {s['label']}. Lernzeitraum {cur['train']:+.0f} → {r['train']:+.0f} $, "
-            f"Test {cur['test']:+.0f} → {r['test']:+.0f} $ (PF {r['test_pf']}). Echtgeld bleibt unverändert.")
+    parts = []
+    if best is not None:
+        parts.append(f"gemeinsam jetzt {shared['label']}")
+    if changes:
+        parts.append("pro Coin " + "; ".join(changes))
+    text = (f"Übungskonto: {'. '.join(parts)}. Alle Coins zusammen: Lernzeitraum {total_before['train']:+.0f} → "
+            f"{total_after['train']:+.0f} $, Test {total_before['test']:+.0f} → {total_after['test']:+.0f} $ "
+            f"(PF {total_after['test_pf']}). Echtgeld bleibt unverändert.")
     _put(account, "last", {"time": int(now), "text": text})
     _log(account, text, now)
     if notify_fn:
@@ -349,7 +470,7 @@ def accept(account, now: float | None = None) -> str | None:
     if not p:
         return None
     old = _get(account, "live")
-    _put(account, "live", {k: v for k, v in p.items() if k in ("strategy", "stop_pct", "trailing_stop_pct", "label")}
+    _put(account, "live", {k: v for k, v in p.items() if k in SHARED_KEYS + ("coins", "label")}
          | {"since": int(now), "prev": old})
     _put(account, "proposal", None)
     _log(account, f"Echtgeld nutzt jetzt: {p['label']} (von dir bestätigt).", now)

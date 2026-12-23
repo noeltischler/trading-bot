@@ -721,6 +721,7 @@ def _learn_html(account: PaperAccount) -> str:
                      "<form method='post' action='/learn/reject' style='display:inline'><button class='lbtn ghost'>Ablehnen</button></form>"
                      "<p class='legend' style='margin:6px 0 0'>Übernehmen geht nur mit verbundener Wallet, für die der Bot handelt.</p></div>")
     last = get("last")
+    coins_html = _learn_coins_html(get("coins"), get("paper"), get("live"))
     hist = list(reversed(learn.history(account)))[:5]
     hist_html = "".join(f"<li><span class='muted'>{_fmt_time(h['time'])}</span> {html.escape(h['text'])}</li>" for h in hist)
     return (f'<section class="card"><h2>Selbst lernen</h2>'
@@ -728,8 +729,46 @@ def _learn_html(account: PaperAccount) -> str:
             + (f"<p class='legend' style='margin:8px 0 0'>Letzte Prüfung: {_fmt_time(last['time'])}</p>" if last else
                "<p class='legend' style='margin:8px 0 0'>Der Bot prüft einmal pro Woche Varianten seiner Einstellung. "
                "Besseres übernimmt er zuerst nur im Übungskonto, fürs Echtgeld fragt er dich.</p>")
+            + coins_html
             + (f"<details style='margin-top:8px'><summary>Verlauf</summary><ul style='margin:6px 0 0;padding-left:18px;line-height:1.5'>{hist_html}</ul></details>" if hist else "")
             + "</section>")
+
+
+def _learn_coins_html(data: dict | None, paper: dict | None, live: dict | None) -> str:
+    """Tabelle „Jeder Coin einzeln“: Ergebnis der letzten Wochen-Prüfung je Coin."""
+    if not data or not data.get("rows"):
+        return ""
+
+    def money(v):
+        cls = "up" if v > 0 else "down" if v < 0 else ""
+        return f"<span class='{cls}'>{_signed(v, 0)} $</span>"
+
+    live_coins = (live or {}).get("coins") or {}
+    paper_coins = (paper or {}).get("coins") or {}
+    body = ""
+    for r in data["rows"]:
+        g, o = r["shared"], r.get("own_result")
+        coin = r["coin"]
+        if r.get("own") and o:
+            mine = (f"{html.escape(r['own'])}<br><span class='muted'>Lernen {money(o['train'])} · Test {money(o['test'])}"
+                    f" · {o['train_trades'] + o['test_trades']} Trades</span>")
+        else:
+            mine = "<span class='muted'>gemeinsame Einstellung (keine eigene klar besser)</span>"
+        where = []
+        if coin in paper_coins:
+            where.append("Übungskonto")
+        if coin in live_coins:
+            where.append("Echtgeld")
+        tag = f"<br><span class='muted'>aktiv: {', '.join(where)}</span>" if where else ""
+        body += (f"<tr><td><b>{html.escape(coin)}</b></td>"
+                 f"<td>Lernen {money(g['train'])}<br>Test {money(g['test'])}</td><td>{mine}{tag}</td></tr>")
+    return ("<details style='margin-top:8px'><summary>Jeder Coin einzeln</summary>"
+            "<p class='legend' style='margin:6px 0'>Backtest letztes Jahr je Coin: gemeinsame Einstellung gegen die "
+            "beste eigene. Eigene gilt nur, wenn sie in Lern- UND Testzeitraum klar besser ist.</p>"
+            "<div style='overflow-x:auto'><table style='width:100%;font-size:13px'>"
+            "<tr><th style='text-align:left'>Coin</th><th style='text-align:left'>Gemeinsam</th>"
+            f"<th style='text-align:left'>Eigene</th></tr>{body}</table></div>"
+            f"<p class='legend' style='margin:6px 0 0'>Stand {_fmt_time(data.get('time', 0))}</p></details>")
 
 
 def _last_price(account: PaperAccount, coin: str) -> float | None:
@@ -1881,6 +1920,7 @@ def _strategies(bot: Bot, account, er_out: dict | None = None) -> dict:
                 cfg = learn.effective(cfg, account, "live" if bot.live else "paper")
         except Exception:  # kaputte gespeicherte Einstellung: dann config.yaml zeigen
             pass
+        cfg = cfg.for_coin(coin)  # eigene Einstellung dieses Coins aus dem Selbst-Lernen
         out[coin] = cfg.strategy
         if er_out is not None:
             er_out[coin] = (cfg.risk.btc_er_min, cfg.risk.er_period)
