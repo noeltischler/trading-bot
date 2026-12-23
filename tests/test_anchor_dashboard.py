@@ -427,3 +427,56 @@ def test_tab_icon_is_linked_and_served():
     assert kind == "image/svg+xml" and body.startswith(b"<svg")
     assert static_file("/apple-touch-icon.png")[0][:4] == b"\x89PNG"
     assert static_file("/../config.yaml") is None
+
+
+def test_chart_shows_trend_ema_btc_zone_and_long_permission():
+    import numpy as np
+    import pandas as pd
+
+    from tradingbot.dashboard import render_chart
+    from tradingbot.storage import CandleStore
+    from tradingbot.strategy import StrategyParams
+
+    acc = PaperAccount(":memory:", fee_pct=0.0)
+    store = CandleStore(":memory:")
+    t0 = _ts("2026-10-01", 0)
+    n = 300
+    times = [t0 + i * 4 * 3600 for i in range(n)]
+    btc = np.linspace(80_000, 100_000, n)          # Bitcoin steigt: über seiner EMA
+    eth = np.linspace(4_000, 3_000, n)             # ETH fällt: unter seiner EMA
+    for coin, close in (("BTC", btc), ("ETH", eth)):
+        store.upsert(coin, "4h", pd.DataFrame({"time": times, "open": close, "high": close * 1.01,
+                                               "low": close * 0.99, "close": close, "volume": 1.0}))
+    strat = (StrategyParams(kind="wedge", lookback=80, btc_filter=200),
+             StrategyParams(kind="meanrev", rsi_period=2, rsi_low=10, rsi_high=90, btc_filter=200),
+             StrategyParams(kind="candle", cooldown_only=True))
+    page = render_chart(acc, store, ["BTC", "ETH"], "4h", "ETH", "1m", now=times[-1] + 4 * 3600,
+                        strategies={"BTC": strat, "ETH": strat})
+    assert 'class="ema ' in page and "EMA 200" in page and "z-long" in page
+    assert "Wann darf der Bot Long?" in page and "BTC-Filter erlaubt <b class='up'>Long</b>" in page
+    assert "Keil 80</td><td class='ok'>✓ ja" in page      # Keil braucht nur den BTC-Filter
+    assert "RSI-2 10/90</td><td class='no'>✗ nein" in page  # RSI-2 braucht zusätzlich ETH über EMA 200
+    assert "Kerzen 20" not in page                          # Pausen-Strategie nicht in der Liste
+    plain = render_chart(acc, store, ["BTC", "ETH"], "4h", "ETH", "1m", now=times[-1] + 4 * 3600)
+    assert "EMA 200" not in plain and "Wann darf" not in plain
+
+
+def test_allowed_sides_never_blocks_a_real_signal():
+    import numpy as np
+    import pandas as pd
+
+    from tradingbot.strategy import LONG, SHORT, StrategyParams, allowed_sides, signals
+
+    rng = np.random.default_rng(1)
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.02, 1500)))
+    btc = 100 * np.exp(np.cumsum(rng.normal(0, 0.02, 1500)))
+    df = pd.DataFrame({"time": np.arange(1500) * 14400, "open": close, "high": close * 1.01,
+                       "low": close * 0.99, "close": close, "volume": 1.0, "btc_close": btc})
+    for p in (StrategyParams(kind="wedge", lookback=80, btc_filter=200),
+              StrategyParams(kind="sweep", lookback=50, use_trend=True, btc_filter=200),
+              StrategyParams(kind="meanrev", rsi_period=2, rsi_low=10, rsi_high=90, btc_filter=200, range_adx=25),
+              StrategyParams(kind="breakout", lookback=30, btc_filter=200)):
+        sig = signals(df, p)
+        lo, sh = allowed_sides(df, p)
+        assert (sig == LONG).sum() + (sig == SHORT).sum() > 0
+        assert lo[sig == LONG].all() and sh[sig == SHORT].all()

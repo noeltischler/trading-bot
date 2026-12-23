@@ -23,7 +23,8 @@ import pandas as pd
 
 from tradingbot.paper import PaperAccount
 from tradingbot.storage import CandleStore
-from tradingbot.strategy import LONG
+from tradingbot.indicators import ema
+from tradingbot.strategy import LONG, StrategyParams, allowed_sides, uses_trend_ema, with_btc
 
 
 def _fmt_time(ts: int) -> str:
@@ -80,12 +81,12 @@ REASONS = {"stop": "Stop", "signal": "Gegensignal", "target": "Gewinnziel"}
 
 _CSS = """
 :root { --bg:#f4f6fb; --card:rgba(255,255,255,.74); --solid:#fff; --text:#0f172a; --muted:#64748b; --line:rgba(15,23,42,.08);
-  --up:#059669; --down:#e11d48; --accent:#4f46e5; --accent2:#06b6d4; --glow:rgba(79,70,229,.18);
+  --up:#059669; --down:#e11d48; --accent:#4f46e5; --accent2:#06b6d4; --glow:rgba(79,70,229,.18); --ema:#d97706; --ema2:#7c3aed;
   --shadow:0 1px 2px rgba(15,23,42,.04), 0 10px 30px -12px rgba(15,23,42,.12); color-scheme:light;
   --edge:rgba(255,255,255,.9); --glass:rgba(255,255,255,.6); --dots:rgba(15,23,42,.07); --hover:rgba(15,23,42,.04); --base:rgba(15,23,42,.18);
   --blob1:rgba(99,102,241,.16); --blob2:rgba(6,182,212,.14); --blob3:rgba(168,85,247,.10); }
 :root[data-theme="dark"] { --bg:#070b14; --card:rgba(17,24,39,.62); --solid:#0b1220; --text:#e5e9f2; --muted:#8b97ad; --line:rgba(148,163,184,.14);
-  --up:#34d399; --down:#fb7185; --accent:#818cf8; --accent2:#22d3ee; --glow:rgba(129,140,248,.35);
+  --up:#34d399; --down:#fb7185; --accent:#818cf8; --accent2:#22d3ee; --glow:rgba(129,140,248,.35); --ema:#fbbf24; --ema2:#c084fc;
   --shadow:0 1px 2px rgba(0,0,0,.4), 0 12px 32px -12px rgba(0,0,0,.6); color-scheme:dark;
   --edge:rgba(148,163,184,.10); --glass:rgba(17,24,39,.55); --dots:rgba(148,163,184,.10); --hover:rgba(148,163,184,.08); --base:rgba(148,163,184,.3);
   --blob1:rgba(99,102,241,.22); --blob2:rgba(6,182,212,.16); --blob3:rgba(168,85,247,.14); }
@@ -247,6 +248,13 @@ svg.candles .entry { stroke:var(--text); stroke-dasharray:6 3; stroke-width:1; o
 .live { display:inline-block; padding:1px 8px; border-radius:999px; background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; font-size:12px; font-weight:650; margin-right:6px }
 tr.hl td { background:rgba(79,70,229,.08) }
 svg.candles .m-exit { fill:var(--solid); stroke:var(--text); stroke-width:2 }
+svg.candles .ema { fill:none; stroke:var(--ema); stroke-width:2; stroke-linejoin:round } svg.candles text.ema-l { fill:var(--ema); font-weight:600 }
+svg.candles .ema.btc { stroke:var(--ema2); stroke-dasharray:6 3 } svg.candles text.ema-l.btc { fill:var(--ema2) }
+svg.candles .z-long { fill:var(--up); opacity:.75 } svg.candles .z-short { fill:var(--down); opacity:.75 }
+.legend .ema { color:var(--ema); font-weight:700 } .legend .ema2 { color:var(--ema2); font-weight:700 }
+.zone { display:inline-block; width:14px; height:6px; border-radius:2px; vertical-align:middle; opacity:.75 }
+.zone.long { background:var(--up) } .zone.short { background:var(--down) }
+table.sides td.ok { color:var(--up); font-weight:700 } table.sides td.no { color:var(--muted) } table.sides td:last-child { white-space:normal; font-size:12.5px; min-width:120px }
 .legend { color:var(--muted); font-size:12.5px; margin-top:8px } .legend b.up, .legend b.down { font-weight:700 }
 .lbtn { font:inherit; font-size:13px; font-weight:600; padding:6px 12px; border:0; border-radius:10px; color:#fff; cursor:pointer;
   background:linear-gradient(90deg,#4f46e5,#06b6d4); margin:6px 4px 0 0 }
@@ -823,8 +831,12 @@ def _trade_table(trades: list[dict], with_coin: bool = True, highlight: int | No
 
 
 def candle_svg(df: pd.DataFrame, tf_seconds: int, trades: list[dict], position=None,
-               price: float | None = None, width: int = 520, height: int = 380) -> str:
-    """Kerzenchart als Inline-SVG mit Ein- und Ausstiegen, Stop und aktuellem Kurs."""
+               price: float | None = None, width: int = 520, height: int = 380,
+               lines: list[tuple[str, pd.Series, str]] | None = None, zone: pd.Series | None = None) -> str:
+    """Kerzenchart als Inline-SVG mit Ein- und Ausstiegen, Stop und aktuellem Kurs.
+    lines: Linien wie die Trend-EMA, je (Beschriftung, Werte passend zu df, CSS-Klasse).
+    zone: je Kerze 1 (Long erlaubt), -1 (Short erlaubt) oder 0, als Streifen am unteren Rand."""
+    lines = [(label, pd.Series(v).reset_index(drop=True), cls) for label, v, cls in (lines or [])]
     if df.empty:
         return '<p class="muted">Für diesen Coin sind noch keine Kurse gespeichert. Sie erscheinen, sobald der Bot läuft.</p>'
     left, right, top, bottom = 4, 76, 12, 28
@@ -839,6 +851,8 @@ def candle_svg(df: pd.DataFrame, tf_seconds: int, trades: list[dict], position=N
         levels += [position.entry, position.stop]
     if price:
         levels.append(price)
+    for _, v, _ in lines:
+        levels += [x for x in v if pd.notna(x)]
     lo, hi = min(levels), max(levels)
     pad = (hi - lo) * 0.05 or hi * 0.01 or 1.0
     lo, hi = lo - pad, hi + pad
@@ -867,6 +881,26 @@ def candle_svg(df: pd.DataFrame, tf_seconds: int, trades: list[dict], position=N
         y_top, y_bot = sy(max(r.open, r.close)), sy(min(r.open, r.close))
         out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{sy(r.high):.1f}" y2="{sy(r.low):.1f}" class="{cls}"/>'
                    f'<rect x="{x - bw / 2:.1f}" y="{y_top:.1f}" width="{bw:.1f}" height="{max(y_bot - y_top, 0.8):.1f}" class="{cls}"/>')
+
+    if zone is not None:  # Streifen: grün = Long erlaubt, rot = Short erlaubt
+        z = list(pd.Series(zone).reset_index(drop=True))
+        times = list(df.time)
+        i = 0
+        while i < len(z):
+            j = i
+            while j + 1 < len(z) and z[j + 1] == z[i]:
+                j += 1
+            if z[i]:
+                x0, x1 = sx(times[i]), sx(times[j] + tf_seconds)
+                out.append(f'<rect x="{x0:.1f}" y="{top + ph - 6:.1f}" width="{max(x1 - x0, 1):.1f}" height="6" '
+                           f'class="{"z-long" if z[i] > 0 else "z-short"}"/>')
+            i = j + 1
+    for label, v, cls in lines:
+        pts = [f"{sx(t + tf_seconds / 2):.1f},{sy(y):.1f}" for t, y in zip(df.time, v) if pd.notna(y)]
+        if len(pts) > 1:
+            out.append(f'<polyline points="{" ".join(pts)}" class="ema {cls}"><title>{html.escape(label)}</title></polyline>')
+            last = v[v.notna()].iloc[-1]
+            labels.append((sy(last), f"ema-l {cls}", html.escape(label.split(" ·")[0])))
 
     def entry_mark(t, v, side, label):
         x, y = sx(t), sy(v)
@@ -922,9 +956,96 @@ def _default_range(tf_seconds: int) -> str:
     return best
 
 
+LIVE_BARS = 400  # so viele Kerzen rechnet der Bot pro Runde (config live_bars), für die Freigabe-Anzeige
+
+
+def _strategy_list(strategy) -> list[StrategyParams]:
+    if strategy is None:
+        return []
+    items = strategy if isinstance(strategy, (list, tuple)) else [strategy]
+    return [x for x in items if not x.cooldown_only]  # Pausen-Strategien handeln nur kurz nach einem Verlust-Stop
+
+
+def chart_filters(df: pd.DataFrame, strategy, btc: pd.DataFrame | None = None) -> dict:
+    """Was der Bot für Long/Short prüft, fürs Chart: Trend-EMA-Linien des Coins,
+    BTC-Filter als Streifen und die Freigabe je Strategie auf der letzten Kerze.
+    df: alle gespeicherten Kerzen des Coins (die EMA braucht Vorlauf)."""
+    items = _strategy_list(strategy)
+    out = {"lines": [], "zone": None, "rows": [], "btc": None, "coin_ema": []}
+    if df.empty or not items:
+        return out
+    btc_len = sorted({x.btc_filter for x in items if x.btc_filter > 0})
+    if btc_len and btc is not None and not btc.empty:
+        df = with_btc(df, btc)
+    else:
+        btc_len = []
+    for n in sorted({x.trend for x in items if uses_trend_ema(x)} | {x.ema_filter for x in items if x.ema_filter > 0}):
+        out["lines"].append((f"EMA {n}", ema(df["close"], n), "" if not out["lines"] else "btc"))
+    if btc_len:
+        b = df["btc_close"]
+        e = ema(b, btc_len[0])
+        out["zone"] = pd.Series(0, index=df.index).mask(b > e, 1).mask(b < e, -1).where(e.notna(), 0)
+    # Freigabe jetzt: wie der Bot auf den letzten LIVE_BARS Kerzen gerechnet
+    tail = df.tail(LIVE_BARS).reset_index(drop=True)
+    last = tail.iloc[-1]
+    if btc_len:
+        e = ema(tail["btc_close"], btc_len[0]).iloc[-1]
+        out["btc"] = (btc_len[0], float(last.btc_close), None if pd.isna(e) else float(e))
+    for n in sorted({x.trend for x in items if uses_trend_ema(x)}):
+        e = ema(tail["close"], n).iloc[-1]
+        out["coin_ema"].append((n, float(last.close), None if pd.isna(e) else float(e)))
+    for x in items:
+        lo, sh = allowed_sides(tail, x)
+        needs = []
+        if x.btc_filter > 0:
+            needs.append(f"BTC-EMA {x.btc_filter}")
+        if uses_trend_ema(x):
+            needs.append(f"EMA {x.trend}")
+        if x.ema_filter > 0:
+            needs.append(f"EMA {x.ema_filter}")
+        if x.range_adx > 0:
+            needs.append(f"seitwärts (ADX unter {x.range_adx:g}) frei")
+        out["rows"].append((x.label(), bool(lo.iloc[-1]), bool(sh.iloc[-1]), x.allow_short, needs))
+    return out
+
+
+def _filter_html(coin: str, f: dict) -> str:
+    """Karte unter dem Chart: Liegt der Kurs über/unter der EMA, welche Strategie darf Long/Short?"""
+    if not f["rows"]:
+        return ""
+
+    def where(price, e):
+        if e is None:
+            return "<span class='muted'>noch zu wenig Kurse</span>"
+        return "<b class='up'>über</b>" if price > e else "<b class='down'>unter</b>"
+
+    parts = []
+    if f["btc"]:
+        n, price, e = f["btc"]
+        verdict = "" if e is None else (" → BTC-Filter erlaubt <b class='up'>Long</b>" if price > e else " → BTC-Filter erlaubt <b class='down'>Short</b>")
+        parts.append(f"<p style='margin:0 0 6px'>Bitcoin {_money(price)} $ liegt {where(price, e)} seiner EMA {n}"
+                     f"{f' ({_money(e)} $)' if e else ''}{verdict}.</p>")
+    for n, price, e in f["coin_ema"]:
+        if coin == "BTC" and f["btc"] and f["btc"][0] == n:
+            continue  # auf dem Bitcoin-Chart ist das dieselbe Linie
+        parts.append(f"<p style='margin:0 0 6px'>{html.escape(coin)} {_money(price)} $ liegt {where(price, e)} seiner EMA {n}"
+                     f"{f' ({_money(e)} $)' if e else ''}.</p>")
+    rows = "".join(
+        f"<tr><td>{html.escape(name)}</td><td class='{'ok' if lo else 'no'}'>{'✓ ja' if lo else '✗ nein'}</td>"
+        f"<td class='{'ok' if sh else 'no'}'>{('✓ ja' if sh else '✗ nein') if can_short else 'nie'}</td>"
+        f"<td class='muted'>{html.escape(', '.join(dict.fromkeys(f'{coin}-{x}' if x.startswith('EMA ') else x for x in needs)) or '–')}</td></tr>"
+        for name, lo, sh, can_short, needs in f["rows"])
+    return (f'<section class="card"><h2>Wann darf der Bot Long? ({html.escape(coin)}, letzte Kerze)</h2>{"".join(parts)}'
+            f'<table class="sides"><tr><th>Strategie</th><th>Long</th><th>Short</th><th>prüft</th></tr>{rows}</table>'
+            "<p class='muted' style='margin:8px 0 0;font-size:12.5px'>Long nur, wenn der Kurs über der genannten EMA liegt, Short nur darunter. "
+            "„Ja“ heißt: die Richtung ist frei, gehandelt wird erst, wenn das Einstiegsmuster der Strategie auftritt.</p></section>")
+
+
 def render_chart(account: PaperAccount, candles: CandleStore, coins: list[str], timeframe: str,
                  coin: str | None = None, range_key: str | None = None, title: str = "Trading-Bot",
-                 now: int | None = None, trade_id: int | None = None, timeframes: dict | None = None) -> str:
+                 now: int | None = None, trade_id: int | None = None, timeframes: dict | None = None,
+                 strategies: dict | None = None) -> str:
+    """strategies: Coin → Strategie(n), mit der der Bot gerade handelt (für EMA-Linie und Freigabe)."""
     all_trades = account.trades()
     focus = next((t for t in all_trades if t["id"] == trade_id), None) if trade_id is not None else None
     coins = coins or sorted({t["coin"] for t in all_trades} | set(account.positions()))
@@ -946,9 +1067,21 @@ def render_chart(account: PaperAccount, candles: CandleStore, coins: list[str], 
         seconds = RANGES[range_key][1]
         since = now - seconds if seconds else 0
 
-    df = candles.load(coin, timeframe, since=since)
-    if until is not None:
-        df = df[df.time <= until].reset_index(drop=True)
+    strategy = (strategies or {}).get(coin)
+    if strategy is not None:  # EMA braucht Vorlauf: alle gespeicherten Kerzen laden, danach zuschneiden
+        full = candles.load(coin, timeframe)
+        needs_btc = any(x.btc_filter > 0 for x in _strategy_list(strategy))
+        btc = candles.load("BTC", timeframe) if needs_btc else None
+        filters = chart_filters(full, strategy, btc)
+        keep = (full.time >= since) & ((full.time <= until) if until is not None else True)
+        df = full[keep].reset_index(drop=True)
+        lines = [(label, v[keep], cls) for label, v, cls in filters["lines"]]
+        zone = filters["zone"][keep] if filters["zone"] is not None else None
+    else:
+        df = candles.load(coin, timeframe, since=since)
+        if until is not None:
+            df = df[df.time <= until].reset_index(drop=True)
+        filters, lines, zone = chart_filters(df, None), [], None
     trades = [t for t in all_trades if t["coin"] == coin]
     first = int(df.time.iloc[0]) if not df.empty else since
     visible = [t for t in trades if t["closed_at"] >= first and (until is None or t["opened_at"] <= until)]
@@ -985,15 +1118,21 @@ def render_chart(account: PaperAccount, candles: CandleStore, coins: list[str], 
         f"<p class='muted' style='margin:6px 0 0;font-size:13px'>Kurse sind ab {_fmt_time(first)} gespeichert, ältere Trades stehen in der Liste.</p>"
     live_html = "" if focus else f'<section class="card"><h2>Live-Position {html.escape(coin)}</h2>{status}</section>'
     # Beim Blick auf einen alten Trade keine Live-Linien, die gehören nicht in den Ausschnitt
-    chart = candle_svg(df, tf, visible, None if focus else position, None if focus else price)
+    chart = candle_svg(df, tf, visible, None if focus else position, None if focus else price, lines=lines, zone=zone)
+    ema_legend = "".join(f" · <span class='{'ema' if not cls else 'ema2'}'>━</span> {html.escape(label)} (Trendlinie)"
+                         for label, _, cls in lines)
+    if zone is not None:
+        ema_legend += (" · <span class='zone long'></span> / <span class='zone short'></span> unten: "
+                       "Bitcoin über / unter seiner EMA (Long / Short erlaubt)")
     body = f"""<div class="pills">{coin_pills}</div>
 {live_html}
 <section class="card">
   <h2>{html.escape(coin)} · {html.escape(timeframe)}-Kerzen{f" · aktuell {_money(price)} $" if price and not focus else ""}</h2>
   <div class="pills small">{range_pills}</div>
   {chart}
-  <div class="legend"><b class="up">▲</b> Einstieg Long · <b class="down">▼</b> Einstieg Short · ○ Ausstieg · <span class="down">- - -</span> Stop · Zeiten in UTC</div>{note}
+  <div class="legend"><b class="up">▲</b> Einstieg Long · <b class="down">▼</b> Einstieg Short · ○ Ausstieg · <span class="down">- - -</span> Stop{ema_legend} · Zeiten in UTC</div>{note}
 </section>
+{"" if focus else _filter_html(coin, filters)}
 {focus_html}
 <section class="card"><h2>Trades {html.escape(coin)} ({len(trades)}, zusammen <span class='{'up' if coin_pnl > 0 else 'down'}'>{_signed(coin_pnl)} $</span>)</h2>{_trade_table(trades[-30:], with_coin=False, highlight=focus["id"] if focus else None)}</section>"""
     return _page(title, "chart", body)
@@ -1671,13 +1810,17 @@ class Bot:
     aliases: list[str] = field(default_factory=list)          # alte Adressen, z. B. /gold
     live: bool = False        # Echtgeld-Ansicht (db_path = data/live.db)
     candles_db: str = ""      # Kerzen fürs Chart, wenn nicht in db_path (Echtgeld: vom Übungskonto)
+    configs: dict = field(default_factory=dict)  # Coin → Config, für EMA-Linie und Long/Short-Freigabe im Chart
+    learned: set = field(default_factory=set)    # Coins, für die "Selbst lernen" die Einstellung ändern kann
 
     def prefix(self, first: bool) -> str:
         return "" if first else f"/{self.slug}"
 
-    def add_coins(self, slug: str, coins: list[str], timeframe: str) -> None:
+    def add_coins(self, slug: str, coins: list[str], timeframe: str, cfg=None) -> None:
         """Ein zweiter Bot mit demselben Konto (z. B. Gold): seine Coins erscheinen hier mit."""
         self.coins += [c for c in coins if c not in self.coins]
+        if cfg is not None:
+            self.configs.update({c: cfg for c in coins})
         self.timeframes.update({c: timeframe for c in coins if timeframe != self.timeframe})
         self.aliases.append(slug)
 
@@ -1710,6 +1853,21 @@ def bot_switch(bots: list[Bot], current: Bot) -> str:
     return f'<nav class="tabs bots">{links}</nav>'
 
 
+def _strategies(bot: Bot, account) -> dict:
+    """Coin → Strategie(n), mit denen dieses Konto gerade handelt (gelernte Einstellung eingerechnet)."""
+    from tradingbot import learn
+
+    out = {}
+    for coin, cfg in bot.configs.items():
+        try:
+            if coin in bot.learned:
+                cfg = learn.effective(cfg, account, "live" if bot.live else "paper")
+        except Exception:  # kaputte gespeicherte Einstellung: dann config.yaml zeigen
+            pass
+        out[coin] = cfg.strategy
+    return out
+
+
 def page_for(bots: list[Bot], bot: Bot, path: str, query: dict, wallet: str | None = None) -> tuple[str, str]:
     """(Inhalt, Content-Type) einer Seite. Links zeigen beim zweiten Bot auf /<slug>/…"""
 
@@ -1725,7 +1883,7 @@ def page_for(bots: list[Bot], bot: Bot, path: str, query: dict, wallet: str | No
                 trade = arg("trade")
                 page = render_chart(account, candles, bot.coins, bot.timeframe, arg("coin"), arg("range"), bot.title,
                                     trade_id=int(trade) if trade and trade.isdigit() else None,
-                                    timeframes=bot.timeframes)
+                                    timeframes=bot.timeframes, strategies=_strategies(bot, account))
             finally:
                 candles.close()
         elif path == "/trades":

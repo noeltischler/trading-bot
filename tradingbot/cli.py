@@ -207,16 +207,18 @@ def cmd_dashboard(args) -> int:
         label = "Krypto" if cfg.name == "Trading-Bot" else cfg.name.removesuffix("-Bot")
         shared = next((b for b in bots if Path(b.db_path).resolve() == Path(cfg.paper_database).resolve()), None)
         if shared:  # gemeinsames Konto: ein Dashboard für alles, Coins mit eigenem Zeitrahmen
-            shared.add_coins(Path(path).stem.lower(), list(cfg.symbols), cfg.timeframe)
+            shared.add_coins(Path(path).stem.lower(), list(cfg.symbols), cfg.timeframe, cfg)
             continue
         bots.append(Bot(Path(path).stem.lower(), label, cfg.name, cfg.paper_database, cfg.start_equity,
-                        cfg.fee_pct, list(cfg.symbols), cfg.timeframe))
+                        cfg.fee_pct, list(cfg.symbols), cfg.timeframe, configs={c: cfg for c in cfg.symbols},
+                        learned=set(cfg.symbols) if Path(path).stem == "config" else set()))  # wie run: Lernen nur für config.yaml
     live_db = load_config(args.config).live_database
     if bots:  # Echtgeld-Ansicht: gleiche Coins, Trades aus data/live.db, Kerzen vom Übungskonto
         main = bots[0]
         main.label = "Übungskonto"
         bots.append(Bot("echtgeld", "Echtgeld", main.title, live_db, 0.0, 0.045, list(main.coins), main.timeframe,
-                        dict(main.timeframes), live=True, candles_db=main.db_path))
+                        dict(main.timeframes), live=True, candles_db=main.db_path,
+                        configs=dict(main.configs), learned=set(main.learned)))
     serve(port=args.port, host=args.host, bots=bots, live_db=live_db)
     return 0
 
