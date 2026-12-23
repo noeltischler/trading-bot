@@ -130,3 +130,30 @@ def test_candle_strategy_finds_hammer_at_range_low():
     assert signals(df, p).iloc[-1] == 0                      # normal: nie
     assert signals(df, p, cooldown=True).iloc[-1] == LONG    # in der Pause: Long
     assert p.label() == "Kerzen 20 (Pause)"
+
+
+def test_efficiency_ratio_trend_vs_zigzag():
+    from tradingbot.indicators import efficiency_ratio
+    trend = pd.Series(np.linspace(100, 120, 40))
+    zigzag = pd.Series([100.0 + (1 if i % 2 else -1) for i in range(40)])
+    assert efficiency_ratio(trend, 20).iloc[-1] == pytest.approx(1.0)
+    assert efficiency_ratio(zigzag, 20).iloc[-1] < 0.1
+
+
+def test_sideways_stop_skips_entries_in_zigzag():
+    from tradingbot.strategy import FLAT
+    closes = list(np.linspace(100, 130, 60))
+    df = _frame(closes)
+    df["btc_close"] = [100.0 + (1 if i % 2 else -1) for i in range(len(df))]
+    sig = pd.Series(FLAT, index=df.index)
+    sig[30] = LONG
+    bp = BacktestParams(fee_pct=0.0, stop_pct=1.0, trail_pct=50.0)
+    assert len(run(df, bp, sig=sig).trades) == 1
+    assert run(df, dataclasses_replace(bp, btc_er_min=0.15), sig=sig).trades == []
+    df["btc_close"] = np.linspace(100, 130, len(df))  # Bitcoin im Trend
+    assert len(run(df, dataclasses_replace(bp, btc_er_min=0.15), sig=sig).trades) == 1
+
+
+def dataclasses_replace(obj, **kw):
+    import dataclasses
+    return dataclasses.replace(obj, **kw)

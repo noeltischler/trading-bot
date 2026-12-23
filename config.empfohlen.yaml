@@ -38,6 +38,8 @@ risk:
   drawdown_brake_pct: 10     # 10 % unter Höchststand: Risiko pro Trade halbieren
   event_pause_hours: 4       # 4 Stunden vor und nach Fed-, Inflations-, Arbeitsmarkt- und EZB-Terminen keine neuen Trades
   cooldown_hours: 48         # nach einem Verlust-Stop 48 Stunden kein neuer Trade auf diesem Coin
+  btc_er_min: 0.15           # Seitwärts-Stopp: keine neuen Trades, solange Bitcoin im Zickzack läuft
+                             # (Effizienz der letzten 20 Kerzen nicht über 0,15)
 
 # Drei Strategien zusammen. Haben mehrere auf derselben Kerze ein Signal, zählt die erste.
 # btc_filter: 200 heißt bei allen: Long nur, wenn Bitcoin über seiner EMA 200 liegt,

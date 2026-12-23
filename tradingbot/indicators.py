@@ -74,3 +74,11 @@ def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False, min_periods=period).mean() / tr
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di)
     return dx.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+
+
+def efficiency_ratio(close: pd.Series, period: int = 20) -> pd.Series:
+    """Kaufman-Effizienz: Nettobewegung geteilt durch die Summe aller Einzelbewegungen
+    der letzten period Kerzen. Nahe 1 = sauberer Trend, nahe 0 = Zickzack (seitwärts)."""
+    net = (close - close.shift(period)).abs()
+    path = close.diff().abs().rolling(period).sum()
+    return net / path.replace(0, float("nan"))

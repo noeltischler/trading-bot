@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from tradingbot.events import event_near
-from tradingbot.indicators import atr
+from tradingbot.indicators import atr, efficiency_ratio
 from tradingbot.position import Position
 from tradingbot.strategy import FLAT, StrategyParams, has_cooldown_strategy, signals
 
@@ -39,6 +39,8 @@ class BacktestParams:
     event_pause_hours: float = 0.0     # >0: so viele Stunden vor und nach wichtigen Wirtschaftsterminen keine neuen Trades
     cooldown_hours: float = 0.0        # >0: nach einem Verlust-Stop so viele Stunden kein neuer Trade auf dem Coin
     cooldown_risk_factor: float = 0.5  # Risiko-Faktor für Pausen-Strategien (cooldown_only) während der Pause
+    btc_er_min: float = 0.0            # >0: Seitwärts-Stopp, keine neuen Trades bei BTC-Effizienz bis zu diesem Wert
+    er_period: int = 20
 
 
 def entry_risk(bp, equity: float, peak: float, day_start: float, now: float | None = None) -> float:
@@ -58,6 +60,15 @@ def in_cooldown(bp, last_loss_stop: float | None, now: float) -> bool:
     springt der Bot so nicht sofort wieder in denselben Zickzack-Markt."""
     return bool(bp.cooldown_hours > 0 and last_loss_stop is not None
                 and now - last_loss_stop < bp.cooldown_hours * 3600)
+
+
+def sideways_stop(bp, df: pd.DataFrame):
+    """True je Kerze, wenn der Seitwärts-Stopp greift (Bitcoin bewegt sich im Zickzack).
+    None, wenn aus oder keine Bitcoin-Kurse (Spalte btc_close) vorhanden sind."""
+    if bp.btc_er_min <= 0 or "btc_close" not in df:
+        return None
+    er = efficiency_ratio(df["btc_close"], bp.er_period)
+    return (~(er > bp.btc_er_min)).to_numpy()
 
 
 def atr_pcts(bp, atr_value: float, price: float) -> tuple[float, float]:
@@ -143,6 +154,7 @@ def run(
     csig = cool_sig.to_numpy() if cool_sig is not None else None
     o, h, l, c, t = (df[k].to_numpy() for k in ("open", "high", "low", "close", "time"))
     a = atr(df).to_numpy()
+    chop = sideways_stop(bp, df)
 
     equity = peak = day_start = bp.start_equity
     day = None
@@ -174,6 +186,8 @@ def run(
             risk = entry_risk(bp, equity, peak, day_start, t[i])
             if cooling:
                 risk *= bp.cooldown_risk_factor
+            elif chop is not None and chop[i - 1]:
+                risk = 0.0  # Seitwärts-Stopp: keine neuen Trades (Pausen-Strategien sind ausgenommen)
             if pos is None and risk > 0:
                 stop_pct, trail_pct = atr_pcts(bp, a[i - 1], o[i])
                 pos = Position.open("", int(prev), o[i], equity, risk, stop_pct, int(t[i]),
